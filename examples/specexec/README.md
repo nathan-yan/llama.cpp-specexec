@@ -14,6 +14,8 @@ Parameters:
 
 - `--spec-draft-n-max N`: max number of drafted tokens in the tree
 - `-np N`: max number of tree leaves (at most 256, `-np 1` drafts a single chain)
+- `--spec-draft-n-beam N`: max number of tokens evaluated per draft pass, B in the paper (default: `n_max / n_pass`, rounded up)
+- `--spec-draft-n-pass N`: max number of draft passes per tree, D in the paper (default: 32). The first pass evaluates the root, so this is also the max tree depth
 - `--spec-draft-p-min P`: stop growing the tree when the best candidate has a cumulative draft probability below P
 
 Notes:
@@ -21,6 +23,7 @@ Notes:
 - Only for models that use the regular KV cache (no recurrent or hybrid memory). The unified KV cache is always enabled.
 - The tree needs `--spec-draft-n-max` free cells in the context of both models, and must fit in one batch (`-b`).
 - The target model keeps logits for every tree node: `(n_max + 1) * n_vocab` floats.
-- The tree depth is limited by the number of draft passes per tree (`SPECEXEC_N_PASS`).
+- The draft model can evaluate more than `n_max` tokens per tree. Only the `n_max` most likely scored tokens are added to the tree. The draft passes stop early when all of them have been evaluated.
+- Tokens evaluated by the draft model that do not end up in the tree still use one of the `-np` sequences in the draft model. With a large `--spec-draft-n-beam` this can stop some branches from growing.
 - With CUDA, layers that are kept in host memory run on the GPU only for batches of 32 tokens or more (see `GGML_OP_OFFLOAD_MIN_BATCH`), so smaller trees can be much slower per token.
 - The logits of a token change slightly with the batch size, so with greedy sampling the output can differ from plain decoding at near ties.

@@ -13,67 +13,101 @@
 #include <string>
 #include <vector>
 
-// number of draft passes used to grow a full tree, this is also the max tree depth
-#define SPECEXEC_N_PASS 32
-
-// max number of continuations considered per tree node
-#define SPECEXEC_TOP_K 8
-
+// a token scored by the draft model, it is not always part of the final tree
 struct tree_node {
-    llama_token  id;
-    int          parent; // index in the tree, -1 for the root
-    llama_pos    pos;
-    float        logp;   // cumulative draft log-prob
-    llama_seq_id seq;    // a sequence whose path goes through this node
+    llama_token id;
+    int         parent; // index in nodes, -1 for the root
+    llama_pos   pos;
+    float       logp;   // cumulative draft log-prob
 
-    std::vector<int>          children;
-    std::vector<llama_seq_id> seq_ids; // sequences of all leaves below this node
+    // draft model state
+    llama_seq_id seq_dft        = -1; // a draft sequence through this node, -1 if not evaluated
+    int          n_children_dft = 0;  // number of evaluated children
+
+    // final tree state
+    int          i_tgt   = -1; // index in the target batch, -1 if not in the tree
+    llama_seq_id seq_tgt = -1; // a target sequence through this node
+
+    std::vector<int>          children; // children in the tree
+    std::vector<llama_seq_id> seq_ids;  // target sequences of all leaves below this node
 };
 
+// a node waiting to be evaluated by the draft model
 struct tree_cand {
-    float       logp;
-    int         parent;
-    llama_token id;
+    float logp;
+    int   i_node;
 
     bool operator<(const tree_cand & other) const {
         return logp < other.logp;
     }
 };
 
-// push the top-k continuations of a node, using the draft logits at batch index i_batch
+// min-heap with the best cumulative log-probs seen while growing a tree
+typedef std::priority_queue<float, std::vector<float>, std::greater<float>> tree_best;
+
+// score the continuations of a node, using the draft logits at batch index i_batch
+// keeps only the ones that can still be among the n_max best tokens
 static void push_cands(
         llama_context * ctx_dft,
         int i_batch,
         int n_vocab,
         int i_node,
-        float logp_node,
-        std::priority_queue<tree_cand> & cands) {
+        size_t n_max,
+        std::vector<llama_token_data> & buf,
+        std::vector<tree_node> & nodes,
+        std::priority_queue<tree_cand> & cands,
+        tree_best & best) {
     const float * logits = llama_get_logits_ith(ctx_dft, i_batch);
 
-    // top-k tokens, sorted by descending logit
-    llama_token top[SPECEXEC_TOP_K];
-    int n_top = 0;
-
-    for (int i = 0; i < n_vocab; ++i) {
-        if (n_top == SPECEXEC_TOP_K && logits[i] <= logits[top[n_top - 1]]) {
-            continue;
-        }
-
-        int j = n_top < SPECEXEC_TOP_K ? n_top++ : n_top - 1;
-        for (; j > 0 && logits[top[j - 1]] < logits[i]; --j) {
-            top[j] = top[j - 1];
-        }
-        top[j] = i;
+    float logit_max = logits[0];
+    for (int i = 1; i < n_vocab; ++i) {
+        logit_max = std::max(logit_max, logits[i]);
     }
 
     double sum = 0.0;
     for (int i = 0; i < n_vocab; ++i) {
-        sum += std::exp(logits[i] - logits[top[0]]);
+        sum += std::exp(logits[i] - logit_max);
     }
-    const float log_z = logits[top[0]] + (float) std::log(sum);
+    const float log_z = logit_max + (float) std::log(sum);
 
-    for (int i = 0; i < n_top; ++i) {
-        cands.push({ logp_node + logits[top[i]] - log_z, i_node, top[i] });
+    const float     logp_node = nodes[i_node].logp;
+    const llama_pos pos       = nodes[i_node].pos + 1;
+
+    const float thold = best.size() < n_max ? -INFINITY : best.top();
+
+    buf.clear();
+    for (int i = 0; i < n_vocab; ++i) {
+        const float logp = logp_node + logits[i] - log_z;
+        if (logp > thold) {
+            buf.push_back({ i, logp, 0.0f });
+        }
+    }
+
+    if (buf.size() > n_max) {
+        std::nth_element(buf.begin(), buf.begin() + n_max, buf.end(), [](const llama_token_data & a, const llama_token_data & b) {
+            return a.logit > b.logit;
+        });
+        buf.resize(n_max);
+    }
+
+    for (const auto & cur : buf) {
+        if (best.size() < n_max) {
+            best.push(cur.logit);
+        } else if (cur.logit > best.top()) {
+            best.pop();
+            best.push(cur.logit);
+        } else {
+            continue;
+        }
+
+        cands.push({ cur.logit, (int) nodes.size() });
+
+        tree_node node;
+        node.id     = cur.id;
+        node.parent = i_node;
+        node.pos    = pos;
+        node.logp   = cur.logit;
+        nodes.push_back(node);
     }
 }
 
@@ -104,8 +138,14 @@ int main(int argc, char ** argv) {
     // max number of tree leaves, each leaf needs its own sequence
     const int n_seq = params.n_parallel;
 
-    // max number of tree nodes added per draft pass
-    const int n_beam = std::max(1, (n_draft + SPECEXEC_N_PASS - 1) / SPECEXEC_N_PASS);
+    // max number of draft passes per tree, the first one evaluates the root
+    // this is also the max tree depth
+    const int n_pass = params.speculative.draft.n_pass;
+
+    // max number of tokens evaluated per draft pass
+    const int n_beam = params.speculative.draft.n_beam > 0
+        ? params.speculative.draft.n_beam
+        : std::max(1, (n_draft + n_pass - 1) / n_pass);
 
     // stop growing the tree when the best candidate is less likely than this
     const float p_min = params.speculative.draft.p_min;
@@ -214,6 +254,8 @@ int main(int argc, char ** argv) {
     int n_drafted = 0;
     int n_accept  = 0;
     int n_rounds  = 0;
+    int n_eval_total = 0;
+    int n_pass_total = 0;
 
     int64_t t_dft_us = 0;
     int64_t t_tgt_us = 0;
@@ -228,71 +270,103 @@ int main(int argc, char ** argv) {
     common_batch batch_dft(ctx_dft);
     common_batch batch_tgt(ctx_tgt);
 
-    std::vector<tree_node> nodes;
-    std::vector<int>       added;
+    std::vector<tree_node>        nodes;
+    std::vector<llama_token_data> buf;
+    std::vector<int>              added;
+    std::vector<int>              order;
+    std::vector<int>              tree;
+
+    // accepted tokens that the draft model did not evaluate yet
+    llama_tokens pending;
 
     const auto t_dec_start = ggml_time_us();
 
     while (!has_eos && (params.n_predict < 0 || n_predict < params.n_predict)) {
         // the tree needs KV cells until the next cleanup
-        const int n_draft_cur = std::min(n_draft, n_ctx - (int) n_past - 1);
+        const int n_free      = n_ctx - (int) n_past - 1;
+        const int n_draft_cur = std::min(n_draft, n_free);
         if (n_draft_cur < 1) {
             LOG_INF("\n%s: the context is full\n", __func__);
             break;
         }
 
         std::priority_queue<tree_cand> cands;
+        tree_best best;
 
         nodes.clear();
-        nodes.push_back({ id_last, -1, n_past, 0.0f, 0, {}, {} });
+        {
+            tree_node root;
+            root.id      = id_last;
+            root.parent  = -1;
+            root.pos     = n_past;
+            root.logp    = 0.0f;
+            root.seq_dft = 0;
+            nodes.push_back(root);
+        }
 
-        int n_seq_cur = 1;
+        int n_seq_dft  = 1;
+        int n_eval_dft = 0;
+        int n_pass_dft = 1;
 
         const auto t_dft_start = ggml_time_us();
 
         batch_dft.clear();
+        for (size_t i = 0; i < pending.size(); ++i) {
+            batch_dft.add(pending[i], n_past - pending.size() + i, 0, false);
+        }
         batch_dft.add(id_last, n_past, 0, true);
         if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_dft.get()) != 0) {
             LOG_ERR("\n%s: failed to eval the draft model\n", __func__);
             return 1;
         }
 
-        push_cands(ctx_dft, 0, n_vocab, 0, 0.0f, cands);
+        push_cands(ctx_dft, pending.size(), n_vocab, 0, n_draft_cur, buf, nodes, cands, best);
 
-        // grow the tree: always add the most likely continuations first
-        while ((int) nodes.size() < n_draft_cur + 1 && !cands.empty()) {
+        // each pass evaluates the most likely tokens that have no continuations yet
+        // it stops when none of them is among the n_draft best tokens
+        // note: this can evaluate more than n_draft tokens, the extra ones are not added to the tree
+        while (n_pass_dft < n_pass) {
             batch_dft.clear();
             added.clear();
 
-            while ((int) nodes.size() < n_draft_cur + 1 && (int) added.size() < n_beam && !cands.empty()) {
+            const float thold = (int) best.size() < n_draft_cur ? -INFINITY : best.top();
+
+            while ((int) added.size() < n_beam && n_eval_dft < n_free && !cands.empty()) {
                 const tree_cand cand = cands.top();
 
-                if (std::exp(cand.logp) < p_min) {
+                if (cand.logp < thold || std::exp(cand.logp) < p_min) {
                     break;
                 }
 
                 cands.pop();
 
-                llama_seq_id seq = nodes[cand.parent].seq;
+                tree_node & node   = nodes[cand.i_node];
+                tree_node & parent = nodes[node.parent];
 
-                if (!nodes[cand.parent].children.empty()) {
-                    if (n_seq_cur >= n_seq) {
+                if (llama_vocab_is_eog(vocab_dft, node.id)) {
+                    continue;
+                }
+
+                llama_seq_id seq = parent.seq_dft;
+
+                if (parent.n_children_dft > 0) {
+                    if (n_seq_dft >= n_seq) {
                         continue;
                     }
 
                     // new branch: the new sequence shares the path from the root to the parent
-                    seq = n_seq_cur++;
+                    seq = n_seq_dft++;
                     llama_memory_seq_rm(mem_dft, seq, -1, -1);
-                    llama_memory_seq_cp(mem_dft, nodes[cand.parent].seq, seq, -1, nodes[cand.parent].pos + 1);
+                    llama_memory_seq_cp(mem_dft, parent.seq_dft, seq, -1, parent.pos + 1);
                 }
 
-                const int i_node = nodes.size();
+                parent.n_children_dft++;
+                node.seq_dft = seq;
 
-                nodes.push_back({ cand.id, cand.parent, nodes[cand.parent].pos + 1, cand.logp, seq, {}, {} });
-                nodes[cand.parent].children.push_back(i_node);
+                added.push_back(cand.i_node);
+                batch_dft.add(node.id, node.pos, seq, true);
 
-                added.push_back(i_node);
-                batch_dft.add(cand.id, nodes[i_node].pos, seq, true);
+                ++n_eval_dft;
             }
 
             if (added.empty()) {
@@ -305,35 +379,81 @@ int main(int argc, char ** argv) {
             }
 
             for (int i = 0; i < (int) added.size(); ++i) {
-                const tree_node & node = nodes[added[i]];
-
-                if (!llama_vocab_is_eog(vocab_dft, node.id)) {
-                    push_cands(ctx_dft, i, n_vocab, added[i], node.logp, cands);
-                }
+                push_cands(ctx_dft, i, n_vocab, added[i], n_draft_cur, buf, nodes, cands, best);
             }
+
+            ++n_pass_dft;
         }
 
         const auto t_tgt_start = ggml_time_us();
 
+        // the tree is made of the n_draft most likely tokens
+        // a parent is always more likely than its children, so it comes first
+        order.resize(nodes.size() - 1);
+        for (size_t i = 0; i < order.size(); ++i) {
+            order[i] = i + 1;
+        }
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return nodes[a].logp != nodes[b].logp ? nodes[a].logp > nodes[b].logp : a < b;
+        });
+
+        int n_seq_tgt = 1;
+
+        nodes[0].i_tgt   = 0;
+        nodes[0].seq_tgt = 0;
+
+        tree.clear();
+        tree.push_back(0);
+
+        for (int i : order) {
+            if ((int) tree.size() >= n_draft_cur + 1) {
+                break;
+            }
+
+            tree_node & node   = nodes[i];
+            tree_node & parent = nodes[node.parent];
+
+            if (parent.i_tgt < 0) {
+                continue;
+            }
+
+            llama_seq_id seq = parent.seq_tgt;
+
+            if (!parent.children.empty()) {
+                if (n_seq_tgt >= n_seq) {
+                    continue;
+                }
+                seq = n_seq_tgt++;
+            }
+
+            node.i_tgt   = tree.size();
+            node.seq_tgt = seq;
+
+            parent.children.push_back(i);
+            tree.push_back(i);
+        }
+
         // a node belongs to the sequences of all leaves below it
-        for (int i = (int) nodes.size() - 1; i >= 0; --i) {
-            if (nodes[i].children.empty()) {
-                nodes[i].seq_ids = { nodes[i].seq };
+        for (int i = (int) tree.size() - 1; i >= 0; --i) {
+            tree_node & node = nodes[tree[i]];
+
+            if (node.children.empty()) {
+                node.seq_ids = { node.seq_tgt };
             }
             if (i > 0) {
-                auto & seq_ids = nodes[nodes[i].parent].seq_ids;
-                seq_ids.insert(seq_ids.end(), nodes[i].seq_ids.begin(), nodes[i].seq_ids.end());
+                auto & seq_ids = nodes[node.parent].seq_ids;
+                seq_ids.insert(seq_ids.end(), node.seq_ids.begin(), node.seq_ids.end());
             }
         }
 
-        for (llama_seq_id s = 1; s < n_seq_cur; ++s) {
+        for (llama_seq_id s = 1; s < n_seq_tgt; ++s) {
             llama_memory_seq_cp(mem_tgt, 0, s, -1, -1);
         }
 
         // eval the whole tree with the target model, parents are always added before their children
         batch_tgt.clear();
-        for (const auto & node : nodes) {
-            batch_tgt.add(node.id, node.pos, node.seq_ids, true);
+        for (int i : tree) {
+            batch_tgt.add(nodes[i].id, nodes[i].pos, nodes[i].seq_ids, true);
         }
 
         if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
@@ -351,7 +471,7 @@ int main(int argc, char ** argv) {
         int n_accept_cur = 0;
 
         while (true) {
-            id_last = common_sampler_sample(smpl, ctx_tgt, cur);
+            id_last = common_sampler_sample(smpl, ctx_tgt, nodes[cur].i_tgt);
 
             common_sampler_accept(smpl, id_last, true);
 
@@ -387,21 +507,42 @@ int main(int argc, char ** argv) {
         // keep only the accepted path, as sequence 0
         n_past = nodes[cur].pos + 1;
 
-        for (auto * mem : { mem_tgt, mem_dft }) {
-            const llama_seq_id s_keep = nodes[cur].seq;
+        {
+            const llama_seq_id s_keep = nodes[cur].seq_tgt;
 
-            llama_memory_seq_rm  (mem, s_keep, n_past, -1);
-            llama_memory_seq_keep(mem, s_keep);
-            llama_memory_seq_cp  (mem, s_keep, 0, -1, -1);
-            llama_memory_seq_keep(mem, 0);
+            llama_memory_seq_rm  (mem_tgt, s_keep, n_past, -1);
+            llama_memory_seq_keep(mem_tgt, s_keep);
+            llama_memory_seq_cp  (mem_tgt, s_keep, 0, -1, -1);
+            llama_memory_seq_keep(mem_tgt, 0);
         }
 
-        LOG_DBG("round %d: tree = %d, leaves = %d, accepted = %d, draft = %.1f ms, target = %.1f ms\n",
-                n_rounds, (int) nodes.size() - 1, n_seq_cur, n_accept_cur, (t_tgt_start - t_dft_start) / 1e3, (t_tgt_end - t_tgt_start) / 1e3);
+        // the last accepted tokens can be missing in the draft model
+        {
+            int i_dft = cur;
 
-        n_drafted += nodes.size() - 1;
+            pending.clear();
+            while (nodes[i_dft].seq_dft < 0) {
+                pending.insert(pending.begin(), nodes[i_dft].id);
+                i_dft = nodes[i_dft].parent;
+            }
+
+            const llama_seq_id s_keep = nodes[i_dft].seq_dft;
+
+            llama_memory_seq_rm  (mem_dft, s_keep, nodes[i_dft].pos + 1, -1);
+            llama_memory_seq_keep(mem_dft, s_keep);
+            llama_memory_seq_cp  (mem_dft, s_keep, 0, -1, -1);
+            llama_memory_seq_keep(mem_dft, 0);
+        }
+
+        LOG_DBG("round %d: tree = %d, leaves = %d, scored = %d, draft evals = %d in %d passes, accepted = %d, draft = %.1f ms, target = %.1f ms\n",
+                n_rounds, (int) tree.size() - 1, n_seq_tgt, (int) nodes.size() - 1, n_eval_dft, n_pass_dft, n_accept_cur,
+                (t_tgt_start - t_dft_start) / 1e3, (t_tgt_end - t_tgt_start) / 1e3);
+
+        n_drafted += tree.size() - 1;
         n_accept  += n_accept_cur;
         n_rounds  += 1;
+        n_eval_total += n_eval_dft;
+        n_pass_total += n_pass_dft;
 
         t_dft_us += t_tgt_start - t_dft_start;
         t_tgt_us += t_tgt_end   - t_tgt_start;
@@ -418,10 +559,13 @@ int main(int argc, char ** argv) {
     LOG_INF("n_draft   = %d\n", n_draft);
     LOG_INF("n_seq     = %d\n", n_seq);
     LOG_INF("n_beam    = %d\n", n_beam);
+    LOG_INF("n_pass    = %d\n", n_pass);
     LOG_INF("n_predict = %d\n", n_predict);
     LOG_INF("n_rounds  = %d\n", n_rounds);
     LOG_INF("n_drafted = %d\n", n_drafted);
     LOG_INF("n_accept  = %d\n", n_accept);
+    LOG_INF("draft evals per round  = %.1f\n", n_rounds > 0 ? (float) n_eval_total / n_rounds : 0.0f);
+    LOG_INF("draft passes per round = %.1f\n", n_rounds > 0 ? (float) n_pass_total / n_rounds : 0.0f);
     LOG_INF("tokens per target pass = %.3f\n", n_rounds > 0 ? (float) n_predict / n_rounds : 0.0f);
     LOG_INF("draft  time per round  = %.1f ms\n", n_rounds > 0 ? t_dft_us / 1e3 / n_rounds : 0.0);
     LOG_INF("target time per round  = %.1f ms\n", n_rounds > 0 ? t_tgt_us / 1e3 / n_rounds : 0.0);
