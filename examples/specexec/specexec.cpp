@@ -1,4 +1,5 @@
 #include "arg.h"
+#include "chat.h"
 #include "common.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -216,7 +217,41 @@ int main(int argc, char ** argv) {
     auto * mem_tgt = llama_get_memory(ctx_tgt);
     auto * mem_dft = llama_get_memory(ctx_dft);
 
-    std::vector<llama_token> inp = common_tokenize(ctx_tgt, params.prompt, true, true);
+    // format the prompt with the chat template of the target model, if it has one
+    std::string prompt = params.prompt;
+    {
+        auto chat_templates = common_chat_templates_init(model_tgt, params.chat_template);
+
+        const bool use_chat = params.conversation_mode == COMMON_CONVERSATION_MODE_AUTO
+            ? common_chat_templates_was_explicit(chat_templates.get())
+            : params.conversation_mode == COMMON_CONVERSATION_MODE_ENABLED;
+
+        if (use_chat) {
+            common_chat_templates_inputs inputs;
+            inputs.use_jinja             = params.use_jinja;
+            inputs.add_generation_prompt = true;
+            inputs.enable_thinking       = params.enable_reasoning != 0;
+            inputs.chat_template_kwargs  = params.default_template_kwargs;
+
+            if (!params.system_prompt.empty()) {
+                common_chat_msg msg;
+                msg.role    = "system";
+                msg.content = params.system_prompt;
+                inputs.messages.push_back(msg);
+            }
+
+            common_chat_msg msg;
+            msg.role    = "user";
+            msg.content = params.prompt;
+            inputs.messages.push_back(msg);
+
+            prompt = common_chat_templates_apply(chat_templates.get(), inputs).prompt;
+
+            LOG_INF("%s: formatted the prompt with the chat template (disable with -no-cnv)\n", __func__);
+        }
+    }
+
+    std::vector<llama_token> inp = common_tokenize(ctx_tgt, prompt, true, true);
 
     const int n_ctx = std::min(llama_n_ctx(ctx_tgt), llama_n_ctx(ctx_dft));
 
