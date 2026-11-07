@@ -2842,7 +2842,7 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const ggml_tensor * gdn = cgraph->nodes[node_idx];
     // the kernel skips the snapshot tail, so the gdn output must not be a graph output
     if (gdn->op != GGML_OP_GATED_DELTA_NET || gdn->type != GGML_TYPE_F32 ||
-        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        (gdn->flags & GGML_TENSOR_FLAG_OUTPUT) || gdn->src[6] != nullptr) {
         return 0;
     }
 
