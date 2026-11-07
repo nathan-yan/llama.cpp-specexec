@@ -1,0 +1,1733 @@
+// Greedy SpecExec for hybrid Qwen3.5 models (GatedDeltaNet + attention), with the target's own
+// low-bit copy as the draft. Port of specexec-pytorch's specexec_hybrid.py.
+//
+// The program builds its own ggml graphs over the weights llama.cpp loads, and keeps its own
+// memory: one attention KV cache and one committed recurrent state per layer, shared by both
+// models (the draft drafts from the target's cache, as it was trained), plus a pool of draft
+// node states. This sidesteps llama_batch/llama_memory, which split a token tree into one
+// ubatch per branch on recurrent models.
+//
+// One step:
+//   1. the draft runs the pending chain (the tokens accepted last step, ending in the target's
+//      bonus token) from the committed state, then grows a tree best-first, a level of at most
+//      `width` nodes per forward, each node starting from its parent's pooled state;
+//   2. the target runs chain + tree in one forward, the tree in depth-first order through
+//      ggml_gated_delta_net_tree, and commits the state after the chain;
+//   3. the target's greedy choices are followed from the chain's end through the tree.
+
+#include "llama.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-alloc.h"
+#include "gguf.h"
+
+#include "llama-model.h"
+#include "llama-adapter.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <limits>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#define DIE(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); exit(1); } while (0)
+
+static double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ---------------------------------------------------------------------------------------------
+// model
+
+struct hparams_t {
+    int   n_embd, n_layer, n_head, n_head_kv, head_dim, n_rot, n_vocab;
+    int   sections[4];
+    int   rope_type, n_ctx_orig;
+    float freq_base, freq_scale, eps;
+    int   d_conv, d_inner, S, H_k, H_v, conv_ch;
+    std::vector<bool> recr;
+};
+
+// A GGUF LoRA (llama.cpp's format: blk.N.name.weight.lora_a [in, rank], .lora_b [rank, out]),
+// loaded so that the A matrices of the linears that share an input (attn_qkv + attn_gate, q/k/v,
+// ffn_gate + ffn_up) are one tensor: one A product per group instead of one per linear, since at
+// draft batch sizes each small product costs a kernel's latency, not its bytes. A group whose
+// B matrices have one shape (ffn_gate + ffn_up) also keeps them as one [rank, out, members]
+// tensor, for one batched B product. The scale
+// alpha / rank is folded into B at load, which saves a kernel per linear; `type` (if not
+// GGML_TYPE_COUNT) converts both matrices, because the stock kernels for a rank-wide q8_0 B
+// (two blocks per row) are far from bandwidth-bound.
+struct lora_t {
+    struct ab_t { ggml_tensor * a = nullptr, * b = nullptr; };
+    std::unordered_map<std::string, ab_t> ab;               // base weight name -> its A (maybe a view) and B
+    std::unordered_map<std::string, ggml_tensor *> a_cat;   // first member of a group -> the group's A
+    std::unordered_map<std::string, ggml_tensor *> b_stack; // first member of a group -> its stacked B, if any
+    int   rank  = 0;
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+
+    void load(const std::string & path, const llama_model & M, float user_scale, ggml_backend_buffer_type_t buft,
+              ggml_type type_a, ggml_type type_b) {
+        ggml_context * meta = nullptr;
+        gguf_init_params gp = { true, &meta };
+        gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+        if (!g) DIE("cannot read %s", path.c_str());
+        const int64_t ka = gguf_find_key(g, "adapter.lora.alpha");
+        const float alpha = ka >= 0 ? gguf_get_val_f32(g, ka) : 0.0f;
+        auto out_type = [&](const ggml_tensor * t, bool is_a) {
+            const ggml_type type = is_a ? type_a : type_b;
+            return type == GGML_TYPE_COUNT ? t->type : type;
+        };
+
+        // groups by layer, in the order their A rows are laid out
+        std::vector<std::vector<std::string>> groups;
+        for (int il = 0; il < (int) M.layers.size(); ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            for (auto names : std::vector<std::vector<const char *>>{{"attn_qkv", "attn_gate"}, {"attn_q", "attn_k", "attn_v"}, {"ffn_gate", "ffn_up"}}) {
+                std::vector<std::string> grp;
+                for (const char * nm : names) {
+                    if (ggml_get_tensor(meta, (b + nm + ".weight.lora_a").c_str())) grp.push_back(b + nm + ".weight");
+                }
+                if (grp.size() > 1) groups.push_back(grp);
+            }
+        }
+        std::unordered_set<std::string> grouped, stacked;
+        for (auto & grp : groups) grouped.insert(grp.begin(), grp.end());
+
+        const int n_tensors = (int) gguf_get_n_tensors(g);
+        ggml_init_params ip = { ggml_tensor_overhead() * (n_tensors + 2 * groups.size() + 8), nullptr, true };
+        ctx = ggml_init(ip);
+        for (auto & grp : groups) {
+            ggml_tensor * a0 = ggml_get_tensor(meta, (grp[0] + ".lora_a").c_str());
+            ggml_tensor * cat = ggml_new_tensor_2d(ctx, out_type(a0, true), a0->ne[0], a0->ne[1] * (int64_t) grp.size());
+            a_cat[grp[0]] = cat;
+            for (size_t i = 0; i < grp.size(); ++i) {
+                ggml_tensor * ai = ggml_get_tensor(meta, (grp[i] + ".lora_a").c_str());
+                GGML_ASSERT(ai->type == a0->type && ai->ne[0] == a0->ne[0] && ai->ne[1] == a0->ne[1]);
+                ab[grp[i]].a = ggml_view_2d(ctx, cat, ai->ne[0], ai->ne[1], cat->nb[1], i * ai->ne[1] * cat->nb[1]);
+            }
+            ggml_tensor * b0 = ggml_get_tensor(meta, (grp[0] + ".lora_b").c_str());
+            bool same = true;
+            for (auto & nm : grp) {
+                ggml_tensor * bi = ggml_get_tensor(meta, (nm + ".lora_b").c_str());
+                same = same && bi && bi->type == b0->type && bi->ne[0] == b0->ne[0] && bi->ne[1] == b0->ne[1];
+            }
+            if (same) {
+                ggml_tensor * st = ggml_new_tensor_3d(ctx, out_type(b0, false), b0->ne[0], b0->ne[1], (int64_t) grp.size());
+                b_stack[grp[0]] = st;
+                for (size_t i = 0; i < grp.size(); ++i) {
+                    ab[grp[i]].b = ggml_view_2d(ctx, st, b0->ne[0], b0->ne[1], st->nb[1], i * st->nb[2]);
+                    stacked.insert(grp[i]);
+                }
+            }
+        }
+        for (int i = 0; i < n_tensors; ++i) {
+            std::string name = gguf_get_tensor_name(g, i);
+            ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
+            const bool is_a = name.size() > 7 && name.compare(name.size() - 7, 7, ".lora_a") == 0;
+            const std::string base = name.substr(0, name.size() - 7);
+            rank = (int) (is_a ? t->ne[1] : t->ne[0]);
+            if (is_a ? grouped.count(base) : stacked.count(base)) continue;
+            ggml_tensor * d = ggml_new_tensor_2d(ctx, out_type(t, is_a), t->ne[0], t->ne[1]);
+            ggml_set_name(d, name.c_str());
+            (is_a ? ab[base].a : ab[base].b) = d;
+        }
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) DIE("cannot allocate the LoRA");
+        const float scale = (alpha > 0 ? alpha / rank : 1.0f) * user_scale;
+
+        // read the data: every tensor is a whole tensor or a view into a group's A
+        std::ifstream f(path, std::ios::binary);
+        const size_t data_off = gguf_get_data_offset(g);
+        std::vector<char> raw, conv;
+        std::vector<float> fl;
+        for (int i = 0; i < n_tensors; ++i) {
+            std::string name = gguf_get_tensor_name(g, i);
+            ggml_tensor * t = ggml_get_tensor(meta, name.c_str());
+            const std::string base = name.substr(0, name.size() - 7);
+            const bool is_a = name.compare(name.size() - 7, 7, ".lora_a") == 0;
+            ggml_tensor * d = is_a ? ab[base].a : ab[base].b;
+            raw.resize(ggml_nbytes(t));
+            f.seekg(data_off + gguf_get_tensor_offset(g, i));
+            f.read(raw.data(), raw.size());
+            const char * src = raw.data();
+            if (d->type != t->type || (!is_a && scale != 1.0f)) {
+                const int64_t n = ggml_nelements(t);
+                fl.resize(n);
+                if (t->type == GGML_TYPE_F32) {
+                    memcpy(fl.data(), raw.data(), n * sizeof(float));
+                } else {
+                    ggml_get_type_traits(t->type)->to_float(raw.data(), fl.data(), n);
+                }
+                if (!is_a) for (float & v : fl) v *= scale;
+                conv.resize(ggml_row_size(d->type, t->ne[0]) * t->ne[1]);
+                ggml_quantize_chunk(d->type, fl.data(), conv.data(), 0, t->ne[1], t->ne[0], nullptr);
+                src = conv.data();
+            }
+            const size_t nbytes = ggml_row_size(d->type, t->ne[0]) * t->ne[1];
+            if (d->view_src) {
+                ggml_backend_tensor_set(d->view_src, src, d->view_offs, nbytes);
+            } else {
+                ggml_backend_tensor_set(d, src, 0, nbytes);
+            }
+        }
+        for (auto & [name, w] : ab) {
+            ggml_tensor * mw = nullptr;
+            for (const auto & [mn, mt] : M.tensors_by_name) if (mn == name) { mw = mt; break; }
+            if (!mw || !w.a || !w.b || mw->ne[0] != w.a->ne[0] || mw->ne[1] != w.b->ne[1]) DIE("LoRA tensor %s does not match the model", name.c_str());
+        }
+        fprintf(stderr, "lora: %zu linears, rank %d, scale %.3f (folded into B), A %s, B %s, %zu shared-input groups (%zu stacked B), %.0f MiB\n",
+                ab.size(), rank, scale, ggml_type_name(ab.begin()->second.a->type), ggml_type_name(ab.begin()->second.b->type), groups.size(),
+                b_stack.size(),
+                ggml_backend_buffer_get_size(buf) / 1048576.0);
+        gguf_free(g);
+        ggml_free(meta);
+    }
+};
+
+struct net_t {
+    llama_model *        lm   = nullptr;
+    lora_t *             lora = nullptr;
+    hparams_t            hp;
+    ggml_backend_sched_t sched = nullptr;
+
+    const llama_model & m() const { return *lm; }
+
+    ggml_tensor * delta(ggml_context * ctx, ggml_tensor * y, const lora_t::ab_t & w, ggml_tensor * ax) const {
+        return ggml_add(ctx, y, ggml_mul_mat(ctx, w.b, ax));
+    }
+
+    // w x (+ the LoRA delta of w); `wc` is the tensor actually multiplied, w or its staged copy
+    ggml_tensor * mm(ggml_context * ctx, ggml_tensor * w, ggml_tensor * wc, ggml_tensor * x) const {
+        ggml_tensor * y = ggml_mul_mat(ctx, wc, x);
+        if (lora) {
+            auto it = lora->ab.find(w->name);
+            if (it != lora->ab.end()) y = delta(ctx, y, it->second, ggml_mul_mat(ctx, it->second.a, x));
+        }
+        return y;
+    }
+
+    // Linears of one input whose weights lie back to back in one buffer (same type and row size)
+    // run as one product over a tensor spanning them: one kernel and one quantization of the input
+    // instead of one per linear. Keyed by the first weight; staged copies never qualify.
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> fused;
+    ggml_context * fused_ctx = nullptr;
+
+    void init_fused() {
+        std::vector<std::vector<ggml_tensor *>> runs;
+        for (const llama_layer & L : m().layers) {
+            for (auto run : std::vector<std::vector<ggml_tensor *>>{{L.wqkv, L.wqkv_gate}, {L.ssm_beta, L.ssm_alpha},
+                                                                    {L.wq, L.wk, L.wv}, {L.ffn_gate, L.ffn_up}}) {
+                bool ok = run[0] && run[0]->buffer && ggml_n_dims(run[0]) == 2;
+                for (size_t i = 0; ok && i < run.size(); ++i) {
+                    ggml_tensor * w = run[i];
+                    ok = w && w->buffer == run[0]->buffer && w->type == run[0]->type && w->ne[0] == run[0]->ne[0] &&
+                         ggml_n_dims(w) == 2 && ggml_is_contiguous(w) &&
+                         (i == 0 || (const char *) w->data == (const char *) run[i - 1]->data + ggml_nbytes(run[i - 1]));
+                }
+                if (ok) runs.push_back(run);
+            }
+        }
+        ggml_init_params ip = { ggml_tensor_overhead() * (runs.size() + 1), nullptr, true };
+        fused_ctx = ggml_init(ip);
+        for (auto & run : runs) {
+            int64_t rows = 0;
+            for (ggml_tensor * w : run) rows += w->ne[1];
+            ggml_tensor * t = ggml_new_tensor_2d(fused_ctx, run[0]->type, run[0]->ne[0], rows);
+            t->data   = run[0]->data;
+            t->buffer = run[0]->buffer;
+            ggml_format_name(t, "%s+%zu", run[0]->name, run.size() - 1);
+            fused[run[0]] = t;
+        }
+    }
+
+    // several linears of the same input; a LoRA group shares one A product (and one B product when
+    // its B matrices are stacked). Outputs may be strided views.
+    std::vector<ggml_tensor *> mm_shared(ggml_context * ctx, const std::vector<ggml_tensor *> & ws,
+                                         const std::vector<ggml_tensor *> & wcs, ggml_tensor * x) const {
+        const int64_t n = x->ne[1];
+        ggml_tensor * F = nullptr;                                            // [sum of rows, n]
+        auto fit = fused.find(ws[0]);
+        if (fit != fused.end() && wcs == ws) F = ggml_mul_mat(ctx, fit->second, x);
+        std::vector<ggml_tensor *> ys;
+        int64_t off = 0;
+        for (size_t i = 0; i < ws.size(); ++i) {
+            ys.push_back(F ? ggml_view_2d(ctx, F, ws[i]->ne[1], n, F->nb[1], off * sizeof(float)) : ggml_mul_mat(ctx, wcs[i], x));
+            off += ws[i]->ne[1];
+        }
+        if (!lora) return ys;
+
+        auto it = lora->a_cat.find(ws[0]->name);
+        if (it == lora->a_cat.end()) {
+            for (size_t i = 0; i < ws.size(); ++i) {
+                auto jt = lora->ab.find(ws[i]->name);
+                if (jt != lora->ab.end()) ys[i] = delta(ctx, ys[i], jt->second, ggml_mul_mat(ctx, jt->second.a, x));
+            }
+            return ys;
+        }
+        const int64_t r = lora->rank, m = (int64_t) ws.size();
+        ggml_tensor * ax = ggml_mul_mat(ctx, it->second, x);                 // [r * m, n]
+        auto st = lora->b_stack.find(ws[0]->name);
+        if (st != lora->b_stack.end()) {
+            const int64_t out = ws[0]->ne[1];
+            ggml_tensor * D = ggml_mul_mat(ctx, st->second, ggml_view_3d(ctx, ax, r, n, m, ax->nb[1], r * sizeof(float), 0));
+            if (F) {
+                // one add over all members: the fused output seen as [out, n, m]
+                ggml_tensor * G = ggml_add(ctx, ggml_view_3d(ctx, F, out, n, m, F->nb[1], out * sizeof(float), 0), D);
+                for (int64_t i = 0; i < m; ++i) ys[i] = ggml_view_2d(ctx, G, out, n, G->nb[1], i * G->nb[2]);
+            } else {
+                for (int64_t i = 0; i < m; ++i) ys[i] = ggml_add(ctx, ys[i], ggml_view_2d(ctx, D, out, n, D->nb[1], i * D->nb[2]));
+            }
+            return ys;
+        }
+        for (int64_t i = 0; i < m; ++i) {
+            const lora_t::ab_t & w = lora->ab.at(ws[i]->name);
+            ggml_tensor * axi = ggml_view_2d(ctx, ax, r, n, ax->nb[1], i * r * ggml_element_size(ax));
+            ys[i] = delta(ctx, ys[i], w, axi);
+        }
+        return ys;
+    }
+};
+
+static hparams_t read_hparams(const llama_model & m) {
+    const auto & h = m.hparams;
+    hparams_t hp;
+    hp.n_embd     = h.n_embd;
+    hp.n_layer    = h.n_layer();
+    hp.n_head     = h.n_head(0);
+    hp.n_head_kv  = 0;
+    hp.head_dim   = h.n_embd_head_k();
+    hp.n_rot      = h.n_rot();
+    hp.n_vocab    = llama_vocab_n_tokens(llama_model_get_vocab(&m));
+    for (int i = 0; i < 4; ++i) hp.sections[i] = h.rope_sections[i];
+    hp.rope_type  = llama_model_rope_type(&m);
+    hp.n_ctx_orig = h.n_ctx_orig_yarn;
+    hp.freq_base  = h.rope_freq_base_train;
+    hp.freq_scale = h.rope_freq_scale_train;
+    hp.eps        = h.f_norm_rms_eps;
+    hp.d_conv     = h.ssm_d_conv;
+    hp.d_inner    = h.ssm_d_inner;
+    hp.S          = h.ssm_d_state;
+    hp.H_k        = h.ssm_n_group;
+    hp.H_v        = h.ssm_dt_rank;
+    hp.conv_ch    = hp.d_inner + 2 * hp.H_k * hp.S;
+    hp.recr.resize(hp.n_layer);
+    for (int il = 0; il < hp.n_layer; ++il) {
+        hp.recr[il] = h.is_recr(il);
+        if (!hp.recr[il]) hp.n_head_kv = h.n_head_kv(il);
+    }
+    if (hp.d_conv != 4)             DIE("conv kernel %d unsupported", hp.d_conv);
+    if (hp.d_inner != hp.S * hp.H_v) DIE("unexpected GDN shapes");
+    return hp;
+}
+
+static bool same_arch(const hparams_t & a, const hparams_t & b) {
+    return a.n_embd == b.n_embd && a.n_layer == b.n_layer && a.n_head == b.n_head && a.n_head_kv == b.n_head_kv &&
+           a.head_dim == b.head_dim && a.conv_ch == b.conv_ch && a.H_v == b.H_v && a.recr == b.recr;
+}
+
+// big matrices of the decoder layers; the rest (norms, conv, gates' biases) stays on the GPU
+static const char * STREAMED_MATS =
+    "(attn_qkv|attn_gate|ssm_out|ssm_alpha|ssm_beta|attn_q|attn_k|attn_v|attn_output|ffn_up|ffn_down|ffn_gate)\\.weight";
+
+// `n` of `L` decoder layers spread evenly, so that the copy stream keeps a streamed layer queued
+// while each resident one computes (the forward is transfer-bound)
+static std::vector<int> spread(int n, int L) {
+    std::vector<int> out;
+    for (int k = 0; k < n; ++k) out.push_back((int) ((2LL * k + 1) * L / (2LL * n)));
+    return out;
+}
+
+// `n` of the layers whose sizes are `sz` spread over the model, or with n < 0 as many as fit in
+// `budget` bytes
+static std::vector<int> resident_layers(const std::vector<size_t> & sz, int n, size_t budget) {
+    const int L = (int) sz.size();
+    if (n > L) DIE("--resident %d: the model has %d decoder layers", n, L);
+    if (n >= 0) return spread(n, L);
+    std::vector<int> best;
+    for (int k = 1; k <= L; ++k) {
+        std::vector<int> s = spread(k, L);
+        size_t total = 0;
+        for (int il : s) total += sz[il];
+        if (total > budget) break;
+        best = s;
+    }
+    return best;
+}
+
+// stream: the decoder matrices and, unless `head_resident`, the lm_head go to pinned host
+// memory (the streamer copies the layers it keeps resident into VRAM itself)
+static llama_model * load_model(const std::string & path, bool stream, bool head_host, bool head_resident = false) {
+    ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gpu) DIE("no GPU device");
+    static std::vector<std::string> patterns;  // overrides keep pointers to these
+    patterns.reserve(16);
+    std::vector<llama_model_tensor_buft_override> ov;
+    if (stream) {
+        std::string p = std::string("blk\\.[0-9]+\\.") + STREAMED_MATS;
+        if (!head_resident) p += "|^output\\.weight$";  // anchored: regex_search would also match attn_output
+        patterns.push_back(p);
+        ov.push_back({patterns.back().c_str(), ggml_backend_dev_host_buffer_type(gpu)});
+    } else if (head_host) {
+        patterns.push_back("^output\\.weight$");
+        ov.push_back({patterns.back().c_str(), ggml_backend_dev_host_buffer_type(gpu)});
+    }
+    ov.push_back({nullptr, nullptr});
+
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers          = 999;
+    mp.load_mode             = LLAMA_LOAD_MODE_NONE;  // pinned host buffers, not the file mapping
+    mp.lazy_mode             = LLAMA_LAZY_MODE_OFF;
+    mp.tensor_buft_overrides = ov.data();
+    llama_model * m = llama_model_load_from_file(path.c_str(), mp);
+    if (!m) DIE("failed to load %s", path.c_str());
+    return m;
+}
+
+// ---------------------------------------------------------------------------------------------
+// memory shared by both models
+
+struct memory_t {
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    int n_ctx = 0, n_pool = 0;
+    std::vector<ggml_tensor *> k, v;          // attention: [head_dim*n_head_kv, n_ctx] f16
+    std::vector<ggml_tensor *> conv, ssm;     // committed: [conv_ch, 3], [S, S, H_v, 1]
+    std::vector<ggml_tensor *> pconv, pssm;   // draft pool: [conv_ch, 3*n_pool], [S*S*H_v, n_pool]
+
+    void init(const hparams_t & hp, int n_ctx_, int n_pool_, ggml_type pool_type, ggml_backend_buffer_type_t buft) {
+        n_ctx  = GGML_PAD(n_ctx_, 256);
+        n_pool = n_pool_;
+        ggml_init_params ip = { ggml_tensor_overhead() * 8 * hp.n_layer, nullptr, true };
+        ctx = ggml_init(ip);
+        k.assign(hp.n_layer, nullptr); v = k; conv = k; ssm = k; pconv = k; pssm = k;
+        const int kv_dim = hp.head_dim * hp.n_head_kv;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            if (hp.recr[il]) {
+                conv[il]  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_ch, hp.d_conv - 1);
+                ssm[il]   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hp.S, hp.S, hp.H_v, 1);
+                // pool rows are gathered to f32 before use, so they can be stored narrower
+                pconv[il] = ggml_new_tensor_2d(ctx, pool_type, hp.conv_ch, (hp.d_conv - 1) * n_pool);
+                pssm[il]  = ggml_new_tensor_2d(ctx, pool_type, hp.S * hp.S * hp.H_v, n_pool);
+            } else {
+                k[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_ctx);
+                v[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_ctx);
+            }
+        }
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) DIE("failed to allocate the cache");
+        ggml_backend_buffer_clear(buf, 0);
+    }
+
+    void clear_committed() const {
+        // zero the committed recurrent state (a new sequence); the KV is masked by position
+        std::vector<uint8_t> zeros;
+        for (size_t il = 0; il < conv.size(); ++il) {
+            for (ggml_tensor * t : {conv[il], ssm[il]}) {
+                if (!t) continue;
+                zeros.assign(ggml_nbytes(t), 0);
+                ggml_backend_tensor_set(t, zeros.data(), 0, zeros.size());
+            }
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// one forward
+
+struct batch_t {
+    std::vector<int32_t> tok, pos;            // n tokens and their positions
+    int kv_start = 0;                         // their K/V go to cells kv_start..kv_start+n-1
+    int n_kv     = 0;                         // attention reads cells [0, n_kv)
+    int prefix   = 0;                         // cells [0, prefix) are visible to every token
+    std::vector<std::vector<int>> visible;    // per token, further visible cells (ancestors, self)
+    std::vector<int32_t> src_slots;           // pool slots whose conv rows are gathered (a draft level,
+                                              // whose tree[0]/tree[3] are pool slots), or (empty) the
+                                              // committed state
+    std::vector<int32_t> tree;                // 4 per token, see ggml_gated_delta_net_tree
+    int n_stack = 0;
+    std::vector<int32_t> conv_idx;            // 4 per token: rows of [3 conv rows per source | token inputs]
+    std::vector<int32_t> out_conv_idx;        // 3 per output state, same rows
+    bool to_pool = false;                     // output states go to pool slots (else: committed, one)
+    std::vector<int64_t> out_slots;           // pool slot per output state
+    std::vector<int32_t> rows;                // tokens whose next-token distribution is needed
+    int topk = 0;                             // 0: argmax per row; >0: top-k log-probs per row
+};
+
+struct result_t {
+    std::vector<int32_t> argmax;              // per row
+    std::vector<int32_t> top_ids;             // topk per row
+    std::vector<float>   top_lp;
+};
+
+struct inputs_t {
+    ggml_tensor *pos = nullptr, *kv_idx = nullptr, *mask = nullptr, *tree = nullptr, *conv_idx = nullptr,
+                *out_conv_idx = nullptr, *slots = nullptr, *slots_conv = nullptr, *src_conv = nullptr, *rows = nullptr;
+};
+
+struct shape_t {
+    int n, n_kv, n_out, n_src, n_stack, nr;
+    bool to_pool;
+};
+
+static shape_t shape_of(const batch_t & b, const memory_t & mem) {
+    shape_t sh;
+    sh.n       = (int) b.tok.size();
+    sh.n_kv    = std::min(mem.n_ctx, (int) GGML_PAD(b.n_kv, 256));
+    sh.n_out   = (int) b.out_conv_idx.size() / 3;
+    sh.n_src   = (int) b.src_slots.size();
+    sh.n_stack = b.n_stack;
+    sh.nr      = (int) b.rows.size();
+    sh.to_pool = b.to_pool;
+    GGML_ASSERT(b.kv_start + sh.n <= mem.n_ctx && b.n_kv <= mem.n_ctx);
+    GGML_ASSERT((int) b.tree.size() == 4 * sh.n && (int) b.conv_idx.size() == 4 * sh.n);
+    GGML_ASSERT(b.to_pool ? (int) b.out_slots.size() == sh.n_out : sh.n_out <= 1);
+    return sh;
+}
+
+// host-side values of the inputs
+struct host_inputs_t {
+    std::vector<int32_t> pos, tree, conv_idx, out_conv_idx, rows, src_conv;
+    std::vector<int64_t> kv_idx, slots, slots_conv;
+    std::vector<ggml_fp16_t> mask;   // [n, n_kv]
+};
+
+static host_inputs_t host_inputs(const batch_t & b, const shape_t & sh) {
+    const int n = sh.n;
+    host_inputs_t h;
+    h.pos.assign(4 * n, 0);   // text tokens: [p, p, p, 0] per section
+    for (int i = 0; i < n; ++i) h.pos[i] = h.pos[n + i] = h.pos[2 * n + i] = b.pos[i];
+    h.kv_idx.resize(n);
+    for (int i = 0; i < n; ++i) h.kv_idx[i] = b.kv_start + i;
+    h.mask.assign((size_t) sh.n_kv * n, ggml_fp32_to_fp16(-INFINITY));
+    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+    for (int i = 0; i < n; ++i) {
+        ggml_fp16_t * row = h.mask.data() + (size_t) i * sh.n_kv;
+        std::fill(row, row + b.prefix, zero);
+        for (int j : b.visible[i]) row[j] = zero;
+    }
+    h.tree = b.tree;
+    h.conv_idx = b.conv_idx;
+    h.rows = b.rows;
+    h.out_conv_idx = b.out_conv_idx;
+    for (int s : b.src_slots) for (int j = 0; j < 3; ++j) h.src_conv.push_back(3 * s + j);
+    h.slots = b.out_slots;
+    for (int64_t s : b.out_slots) for (int j = 0; j < 3; ++j) h.slots_conv.push_back(3 * s + j);
+    return h;
+}
+
+static void upload(ggml_tensor * t, const void * data, size_t bytes) {
+    if (t && bytes) ggml_backend_tensor_set(t, data, 0, bytes);
+}
+
+template <typename T> static void upload(ggml_tensor * t, const std::vector<T> & v) {
+    upload(t, v.data(), v.size() * sizeof(T));
+}
+
+static void upload_all(const inputs_t & in, const host_inputs_t & h) {
+    upload(in.pos, h.pos);
+    upload(in.kv_idx, h.kv_idx);
+    upload(in.mask, h.mask);
+    upload(in.tree, h.tree);
+    upload(in.conv_idx, h.conv_idx);
+    upload(in.rows, h.rows);
+    upload(in.src_conv, h.src_conv);
+    upload(in.out_conv_idx, h.out_conv_idx);
+    upload(in.slots, h.slots);
+    upload(in.slots_conv, h.slots_conv);
+}
+
+static ggml_tensor * rms(ggml_context * c, ggml_tensor * x, ggml_tensor * w, float eps) {
+    return ggml_mul(c, ggml_rms_norm(c, x, eps), w);
+}
+
+static ggml_tensor * l2(ggml_context * c, ggml_tensor * x, float eps) {
+    const float n = x->ne[0];
+    return ggml_scale(c, ggml_rms_norm(c, x, eps / n), 1.0f / sqrtf(n));
+}
+
+using staged_t = std::unordered_map<const ggml_tensor *, ggml_tensor *>;
+
+// one decoder layer; `staged` maps streamed weights to their copies in VRAM
+static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t & net, const memory_t & mem, int il,
+                                 ggml_tensor * x, const inputs_t & in, const shape_t & sh, const staged_t * staged) {
+    const hparams_t & hp = net.hp;
+    const llama_layer & L = net.m().layers[il];
+    const int n = sh.n;
+    const int S = hp.S, H_k = hp.H_k, H_v = hp.H_v, hd = hp.head_dim;
+    const size_t f4 = sizeof(float);
+    const int kv_dim = hd * hp.n_head_kv;
+    auto stg = [&](ggml_tensor * w) {
+        if (staged) {
+            auto it = staged->find(w);
+            if (it != staged->end()) return it->second;
+        }
+        return w;
+    };
+    auto mm = [&](ggml_tensor * w, ggml_tensor * a) { return net.mm(c, w, stg(w), a); };
+    auto mm2 = [&](std::vector<ggml_tensor *> ws, ggml_tensor * a) {
+        std::vector<ggml_tensor *> wcs;
+        for (ggml_tensor * w : ws) wcs.push_back(stg(w));
+        return net.mm_shared(c, ws, wcs, a);
+    };
+
+    ggml_tensor * res = x;
+    ggml_tensor * cur = rms(c, x, L.attn_norm, hp.eps);
+
+    if (hp.recr[il]) {
+        auto qz = mm2({L.wqkv, L.wqkv_gate}, cur);
+        ggml_tensor * qkv  = qz[0];                                            // [conv_ch, n]
+        ggml_tensor * z    = qz[1];                                            // [d_inner, n]
+        auto ba = mm2({L.ssm_beta, L.ssm_alpha}, cur);
+        ggml_tensor * beta = ggml_sigmoid(c, ba[0]);                           // [H_v, n]
+        ggml_tensor * a    = ggml_softplus(c, ggml_add(c, ba[1], L.ssm_dt));
+        ggml_tensor * g    = ggml_mul(c, a, L.ssm_a);
+        beta = ggml_reshape_4d(c, beta, 1, H_v, n, 1);
+        g    = ggml_reshape_4d(c, g,    1, H_v, n, 1);
+
+        // causal conv over each token's three predecessors along its path: gather the
+        // windows from [source conv rows | token inputs], then a length-4 ssm_conv per token
+        ggml_tensor * src = sh.n_src > 0 ? ggml_get_rows(c, mem.pconv[il], in.src_conv) : mem.conv[il];
+        ggml_tensor * X   = ggml_concat(c, src, qkv, 1);                       // [conv_ch, R + n]
+        ggml_tensor * win = ggml_get_rows(c, X, in.conv_idx);                  // [conv_ch, 4n]
+        win = ggml_cont(c, ggml_permute(c, ggml_reshape_3d(c, win, hp.conv_ch, 4, n), 1, 0, 2, 3));
+        ggml_tensor * conv = ggml_silu(c, ggml_reshape_2d(c, ggml_ssm_conv(c, win, L.ssm_conv1d), hp.conv_ch, n));
+        if (sh.n_out > 0) {
+            ggml_tensor * o = ggml_get_rows(c, X, in.out_conv_idx);            // [conv_ch, 3*n_out]
+            if (sh.to_pool) {
+                ggml_build_forward_expand(gf, ggml_set_rows(c, mem.pconv[il], o, in.slots_conv));
+            } else {
+                ggml_build_forward_expand(gf, ggml_cpy(c, o, mem.conv[il]));
+            }
+        }
+
+        const size_t nb1 = conv->nb[1];
+        ggml_tensor * q = ggml_view_4d(c, conv, S, H_k, n, 1, S * f4, nb1, nb1 * n, 0);
+        ggml_tensor * k = ggml_view_4d(c, conv, S, H_k, n, 1, S * f4, nb1, nb1 * n, H_k * S * f4);
+        ggml_tensor * v = ggml_view_4d(c, conv, S, H_v, n, 1, S * f4, nb1, nb1 * n, 2 * H_k * S * f4);
+        q = l2(c, q, hp.eps);
+        k = l2(c, k, hp.eps);
+
+        ggml_tensor * o;
+        if (sh.n_src > 0) {
+            // a draft level: the kernel reads each token's starting state from the pool and writes
+            // the new states back into it, with no f32 copies of either
+            ggml_tensor * pool = ggml_reshape_4d(c, mem.pssm[il], S, S, H_v, mem.n_pool);
+            o = ggml_gated_delta_net_tree_pool(c, q, k, v, g, beta, pool, in.tree, sh.n_stack);
+        } else {
+            o = ggml_gated_delta_net_tree(c, q, k, v, g, beta, mem.ssm[il], in.tree, sh.n_out, sh.n_stack);
+        }
+        ggml_tensor * attn = ggml_view_4d(c, o, S, H_v, n, 1, S * f4, S * H_v * f4, S * H_v * n * f4, 0);
+        if (sh.n_out > 0 && sh.n_src == 0) {
+            const int64_t D = (int64_t) S * S * H_v;
+            ggml_tensor * so = ggml_view_2d(c, o, D, sh.n_out, D * f4, (size_t) S * H_v * n * f4);
+            if (sh.to_pool) {
+                ggml_build_forward_expand(gf, ggml_set_rows(c, mem.pssm[il], so, in.slots));
+            } else {
+                ggml_build_forward_expand(gf, ggml_cpy(c, so, ggml_reshape_2d(c, mem.ssm[il], D, 1)));
+            }
+        }
+        ggml_tensor * normed = ggml_reshape_2d(c, rms(c, attn, L.ssm_norm, hp.eps), hp.d_inner, n);
+        cur = mm(L.ssm_out, ggml_swiglu_split(c, z, normed));                  // rms(attn) * silu(z)
+    } else {
+        auto qkv3 = mm2({L.wq, L.wk, L.wv}, cur);
+        ggml_tensor * qf = qkv3[0];                                            // [2*hd*n_head, n]
+        ggml_tensor * Q  = ggml_view_3d(c, qf, hd, hp.n_head, n, 2 * hd * f4, qf->nb[1], 0);
+        ggml_tensor * gate = ggml_view_3d(c, qf, hd, hp.n_head, n, 2 * hd * f4, qf->nb[1], hd * f4);
+        gate = ggml_cont_2d(c, gate, hd * hp.n_head, n);
+        Q = rms(c, Q, L.attn_q_norm, hp.eps);
+        ggml_tensor * K = rms(c, ggml_view_3d(c, qkv3[1], hd, hp.n_head_kv, n, hd * f4, qkv3[1]->nb[1], 0), L.attn_k_norm, hp.eps);
+        ggml_tensor * V = qkv3[2];                                             // [kv_dim, n]
+        int sections[4];
+        std::copy(hp.sections, hp.sections + 4, sections);
+        Q = ggml_rope_multi(c, Q, in.pos, nullptr, hp.n_rot, sections, hp.rope_type, hp.n_ctx_orig,
+                            hp.freq_base, hp.freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
+        K = ggml_rope_multi(c, K, in.pos, nullptr, hp.n_rot, sections, hp.rope_type, hp.n_ctx_orig,
+                            hp.freq_base, hp.freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_build_forward_expand(gf, ggml_set_rows(c, mem.k[il], ggml_reshape_2d(c, K, kv_dim, n), in.kv_idx));
+        ggml_build_forward_expand(gf, ggml_set_rows(c, mem.v[il], V, in.kv_idx));
+        ggml_tensor * kc = ggml_view_3d(c, mem.k[il], hd, hp.n_head_kv, sh.n_kv, hd * 2, mem.k[il]->nb[1], 0);
+        ggml_tensor * vc = ggml_view_3d(c, mem.v[il], hd, hp.n_head_kv, sh.n_kv, hd * 2, mem.v[il]->nb[1], 0);
+        ggml_tensor * fa = ggml_flash_attn_ext(c, ggml_permute(c, Q, 0, 2, 1, 3), ggml_permute(c, kc, 0, 2, 1, 3),
+                                               ggml_permute(c, vc, 0, 2, 1, 3), in.mask, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        fa = ggml_reshape_2d(c, fa, hd * hp.n_head, n);
+        cur = mm(L.wo, ggml_mul(c, fa, ggml_sigmoid(c, gate)));
+    }
+
+    cur = ggml_add(c, cur, res);
+    res = cur;
+    cur = rms(c, cur, L.attn_post_norm, hp.eps);
+    auto gu = mm2({L.ffn_gate, L.ffn_up}, cur);
+    cur = mm(L.ffn_down, ggml_swiglu_split(c, gu[0], gu[1]));
+    return ggml_add(c, cur, res);
+}
+
+static constexpr int GRAPH_MAX   = 32768;
+static constexpr int HEAD_CHUNK  = 128;   // rows per lm_head chunk when only the argmax is kept
+
+struct timing_t { double build = 0, alloc = 0, compute = 0; int calls = 0; };
+
+static ggml_context * arena_ctx(std::vector<uint8_t> & arena, int max_nodes) {
+    const size_t size = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+    if (arena.size() < size) arena.resize(size);
+    ggml_init_params ip = { size, arena.data(), true };
+    return ggml_init(ip);
+}
+
+// the whole model as one graph through the scheduler (the draft, or a resident target).
+// `arena` holds the graph's tensors: the CUDA backend keys its captured graphs by the first node's
+// address, so a forward rebuilt in the same arena with the same shapes replays its CUDA graph
+static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, std::vector<uint8_t> & arena, timing_t * tm = nullptr) {
+    const hparams_t & hp = net.hp;
+    const llama_model & M = net.m();
+    const shape_t sh = shape_of(b, mem);
+    const int n = sh.n, nr = sh.nr;
+
+    const double t0 = now_s();
+    ggml_context * c = arena_ctx(arena, GRAPH_MAX);
+    ggml_cgraph * gf = ggml_new_graph_custom(c, GRAPH_MAX, false);
+
+    inputs_t in;
+    auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
+    ggml_tensor * tok = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, n));
+    in.pos      = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
+    in.kv_idx   = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, n));
+    in.mask     = input(ggml_new_tensor_2d(c, GGML_TYPE_F16, sh.n_kv, n));
+    in.tree     = input(ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, n));
+    in.conv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
+    in.rows     = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, nr));
+    if (sh.n_src > 0) {
+        in.src_conv = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 3 * sh.n_src));
+    }
+    if (sh.n_out > 0) {
+        in.out_conv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 3 * sh.n_out));
+        if (sh.to_pool) {
+            if (sh.n_src == 0) in.slots = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, sh.n_out));  // else written in-kernel
+            in.slots_conv = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, 3 * sh.n_out));
+        }
+    }
+
+    ggml_tensor * x = ggml_get_rows(c, M.tok_embd, tok);
+    for (int il = 0; il < hp.n_layer; ++il) {
+        x = build_layer(c, gf, net, mem, il, x, in, sh, nullptr);
+    }
+    x = ggml_get_rows(c, rms(c, x, M.output_norm, hp.eps), in.rows);           // [n_embd, nr]
+
+    std::vector<ggml_tensor *> outs;
+    ggml_tensor * top_ids = nullptr, * top_lp = nullptr;
+    if (b.topk == 0) {
+        for (int r0 = 0; r0 < nr; r0 += HEAD_CHUNK) {
+            const int rn = std::min(HEAD_CHUNK, nr - r0);
+            ggml_tensor * xr = ggml_view_2d(c, x, hp.n_embd, rn, x->nb[1], r0 * x->nb[1]);
+            ggml_tensor * am = ggml_argmax(c, net.mm(c, M.output, M.output, xr));
+            ggml_set_output(am);
+            ggml_build_forward_expand(gf, am);
+            outs.push_back(am);
+        }
+    } else {
+        ggml_tensor * probs = ggml_soft_max(c, net.mm(c, M.output, M.output, x));     // [V, nr]
+        top_ids = ggml_top_k(c, probs, b.topk);                                         // [k, nr]
+        top_lp  = ggml_log(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, hp.n_vocab, nr), top_ids));
+        ggml_set_output(top_ids);
+        ggml_set_output(top_lp);
+        ggml_build_forward_expand(gf, top_ids);
+        ggml_build_forward_expand(gf, top_lp);
+    }
+    const double t1 = now_s();
+
+    if (!ggml_backend_sched_alloc_graph(net.sched, gf)) DIE("graph allocation failed");
+    const double t2 = now_s();
+
+    upload(tok, b.tok);
+    upload_all(in, host_inputs(b, sh));
+    if (ggml_backend_sched_graph_compute(net.sched, gf) != GGML_STATUS_SUCCESS) DIE("compute failed");
+
+    result_t r;
+    if (b.topk == 0) {
+        r.argmax.resize(nr);
+        for (size_t i = 0; i < outs.size(); ++i) {
+            ggml_backend_tensor_get(outs[i], r.argmax.data() + i * HEAD_CHUNK, 0, ggml_nbytes(outs[i]));
+        }
+    } else {
+        r.top_ids.resize((size_t) b.topk * nr);
+        r.top_lp.resize((size_t) b.topk * nr);
+        ggml_backend_tensor_get(top_ids, r.top_ids.data(), 0, ggml_nbytes(top_ids));
+        ggml_backend_tensor_get(top_lp,  r.top_lp.data(),  0, ggml_nbytes(top_lp));
+    }
+    const double t3 = now_s();
+    ggml_backend_sched_reset(net.sched);
+    ggml_free(c);
+    if (tm) { tm->build += t1 - t0; tm->alloc += t2 - t1; tm->compute += t3 - t2; tm->calls++; }
+    return r;
+}
+
+// ---------------------------------------------------------------------------------------------
+// the target with its weights in pinned host memory: one graph per layer, each layer's weights
+// copied into one of `n_slots` VRAM slots on a copy stream while earlier layers compute, so
+// the forward costs max(transfer, compute) instead of their sum. The lm_head streams the same
+// way in row chunks, each producing its own argmax and maximum.
+
+struct streamer_t {
+    net_t &          net;
+    const memory_t & mem;
+    ggml_backend_t   compute = nullptr, copy = nullptr;
+    int              n_max = 0;      // most tokens per forward
+
+    struct piece_t { const void * host; ggml_tensor * dev; size_t bytes; };
+    std::vector<std::vector<piece_t>> units;   // n_layer layers, then the head chunks
+    std::vector<ggml_tensor *> head;           // staged head chunk per unit after the layers
+    std::vector<int64_t>       head_row0;
+    staged_t                   staged;
+    // units with something to copy, in order, and each unit's slot (-1: resident, nothing to
+    // copy); slots go round the copied units only, so resident layers do not shorten how far
+    // ahead the copy stream runs
+    std::vector<int>           copied, slot_of;
+    std::vector<ggml_backend_buffer_t> slots;
+    ggml_backend_buffer_t              resident_buf = nullptr;
+    std::vector<ggml_backend_event_t>  ev_copied, ev_free;
+    ggml_context * wctx = nullptr;
+
+    // persistent device tensors: activations, inputs, head outputs
+    ggml_context * pctx = nullptr;
+    ggml_backend_buffer_t pbuf = nullptr;
+    ggml_tensor *x[2], *xr, *pos, *kv_idx, *mask, *tree, *conv_idx, *out_conv_idx, *rows, *am, *val;
+
+    ggml_gallocr_t galloc = nullptr;
+    std::vector<uint8_t> arena;
+    timing_t tm;
+
+    // n_resident layers (n_resident < 0: as many as fit in `budget` bytes, less what the streamer
+    // allocates for itself) are copied into VRAM once and never streamed
+    void init(ggml_backend_dev_t dev, int n_slots, int n_max_, int n_resident = 0, size_t budget = 0) {
+        n_max = n_max_;
+        const hparams_t & hp = net.hp;
+        const llama_model & M = net.m();
+        compute = ggml_backend_dev_init(dev, nullptr);
+        copy    = ggml_backend_dev_init(dev, nullptr);
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+        const size_t align = 256;
+
+        // streamed weights per layer: those llama.cpp put in host memory
+        std::vector<std::vector<ggml_tensor *>> host_w(hp.n_layer);
+        for (const auto & [name, t] : M.tensors_by_name) {
+            int il = -1;
+            if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < 0 || il >= hp.n_layer) continue;
+            if (t->buffer && ggml_backend_buffer_is_host(t->buffer)) host_w[il].push_back(t);
+        }
+        std::vector<size_t> layer_bytes(hp.n_layer, 0);
+        for (int il = 0; il < hp.n_layer; ++il) {
+            for (ggml_tensor * t : host_w[il]) layer_bytes[il] += GGML_PAD(ggml_nbytes(t), align);
+        }
+        const size_t slot_size = *std::max_element(layer_bytes.begin(), layer_bytes.end());
+        // a head tied to the embedding stays where llama.cpp put it (resident): one chunk, no copy
+        const bool head_streamed = ggml_backend_buffer_is_host(M.output->buffer);
+        const size_t row_bytes  = M.output->nb[1];
+        const int64_t chunk_rows = head_streamed ? std::max<int64_t>(1, slot_size / row_bytes) : M.output->ne[1];
+        const int n_chunks = (int) ((M.output->ne[1] + chunk_rows - 1) / chunk_rows);
+
+        // the persistent buffers' size does not depend on residency; ~32 MiB, allowed for here
+        const size_t own = (size_t) n_slots * slot_size + ((size_t) 64 << 20);
+        const std::vector<int> res = resident_layers(layer_bytes, n_resident, budget > own ? budget - own : 0);
+        std::vector<bool> is_res(hp.n_layer, false);
+        size_t resident_bytes = 0;
+        for (int il : res) { is_res[il] = true; resident_bytes += layer_bytes[il]; }
+
+        ggml_init_params ip = { ggml_tensor_overhead() * (hp.n_layer * 16 + n_chunks + 8), nullptr, true };
+        wctx = ggml_init(ip);
+        for (int s = 0; s < n_slots; ++s) {
+            slots.push_back(ggml_backend_buft_alloc_buffer(buft, slot_size));
+            if (!slots.back()) DIE("cannot allocate a %.0f MiB staging slot", slot_size / 1048576.0);
+            ev_copied.push_back(ggml_backend_event_new(dev));
+            ev_free.push_back(ggml_backend_event_new(dev));
+        }
+        if (resident_bytes > 0) {
+            resident_buf = ggml_backend_buft_alloc_buffer(buft, resident_bytes);
+            if (!resident_buf) DIE("cannot allocate %.0f MiB for resident layers", resident_bytes / 1048576.0);
+        }
+        auto place = [&](int unit, ggml_tensor * t, size_t & off) {
+            if (off == 0) {  // first tensor of a copied unit
+                slot_of[unit] = (int) copied.size() % n_slots;
+                copied.push_back(unit);
+            }
+            ggml_backend_buffer_t buf = slots[slot_of[unit]];
+            ggml_backend_tensor_alloc(buf, t, (char *) ggml_backend_buffer_get_base(buf) + off);
+            off += GGML_PAD(ggml_nbytes(t), align);
+        };
+        units.resize(hp.n_layer);
+        slot_of.assign(hp.n_layer + n_chunks, -1);
+        size_t res_off = 0;
+        for (int il = 0; il < hp.n_layer; ++il) {
+            size_t off = 0;
+            for (ggml_tensor * t : host_w[il]) {
+                ggml_tensor * d = ggml_dup_tensor(wctx, t);
+                ggml_set_name(d, t->name);
+                staged[t] = d;
+                if (is_res[il]) {  // one copy now; the unit stays empty
+                    ggml_backend_tensor_alloc(resident_buf, d, (char *) ggml_backend_buffer_get_base(resident_buf) + res_off);
+                    res_off += GGML_PAD(ggml_nbytes(t), align);
+                    ggml_backend_tensor_set(d, t->data, 0, ggml_nbytes(t));
+                } else {
+                    place(il, d, off);
+                    units[il].push_back({t->data, d, ggml_nbytes(t)});
+                }
+            }
+        }
+        for (int j = 0; j < n_chunks; ++j) {
+            if (!head_streamed) {
+                head.push_back(M.output);
+                head_row0.push_back(0);
+                units.push_back({});
+                continue;
+            }
+            const int64_t r0 = j * chunk_rows, rn = std::min<int64_t>(chunk_rows, M.output->ne[1] - r0);
+            ggml_tensor * d = ggml_new_tensor_2d(wctx, M.output->type, M.output->ne[0], rn);
+            size_t off = 0;
+            place(hp.n_layer + j, d, off);
+            head.push_back(d);
+            head_row0.push_back(r0);
+            units.push_back({{(const char *) M.output->data + r0 * row_bytes, d, (size_t) rn * row_bytes}});
+        }
+
+        ggml_init_params pp = { ggml_tensor_overhead() * 16, nullptr, true };
+        pctx = ggml_init(pp);
+        x[0]         = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max);
+        x[1]         = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max);
+        xr           = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max);
+        pos          = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, 4 * n_max);
+        kv_idx       = ggml_new_tensor_1d(pctx, GGML_TYPE_I64, n_max);
+        mask         = ggml_new_tensor_1d(pctx, GGML_TYPE_F16, (int64_t) mem.n_ctx * n_max);
+        tree         = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, 4 * n_max);
+        conv_idx     = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, 4 * n_max);
+        out_conv_idx = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, 3);
+        rows         = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_max);
+        am           = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, (int64_t) n_chunks * n_max);
+        val          = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) n_chunks * n_max);
+        pbuf = ggml_backend_alloc_ctx_tensors_from_buft(pctx, buft);
+        if (!pbuf) DIE("cannot allocate the streamer's buffers");
+        galloc = ggml_gallocr_new(buft);
+        std::string ids;
+        for (int il : res) ids += (ids.empty() ? "" : ",") + std::to_string(il);
+        fprintf(stderr, "streamer: %d slots of %.0f MiB, lm_head in %d chunks%s, %.0f MiB of buffers; "
+                "%zu of %d layers resident (%.0f MiB%s%s)\n", n_slots, slot_size / 1048576.0, n_chunks,
+                head_streamed ? "" : " (resident)", ggml_backend_buffer_get_size(pbuf) / 1048576.0,
+                res.size(), hp.n_layer, resident_bytes / 1048576.0, ids.empty() ? "" : ": ", ids.c_str());
+    }
+
+    // k-th copied unit
+    void issue_copy(int k) {
+        const int u = copied[k];
+        for (const piece_t & p : units[u]) ggml_backend_tensor_set_async(copy, p.dev, p.host, 0, p.bytes);
+        ggml_backend_event_record(ev_copied[slot_of[u]], copy);
+    }
+
+    inputs_t views(ggml_context * c, const shape_t & sh) const {
+        inputs_t in;
+        in.pos      = ggml_view_1d(c, pos, 4 * sh.n, 0);
+        in.kv_idx   = ggml_view_1d(c, kv_idx, sh.n, 0);
+        in.mask     = ggml_view_2d(c, mask, sh.n_kv, sh.n, (size_t) sh.n_kv * sizeof(ggml_fp16_t), 0);
+        in.tree     = ggml_view_2d(c, tree, 4, sh.n, 4 * sizeof(int32_t), 0);
+        in.conv_idx = ggml_view_1d(c, conv_idx, 4 * sh.n, 0);
+        in.rows     = ggml_view_1d(c, rows, sh.nr, 0);
+        if (sh.n_out > 0) in.out_conv_idx = ggml_view_1d(c, out_conv_idx, 3 * sh.n_out, 0);
+        return in;
+    }
+
+    // argmax over the vocabulary after each row
+    std::vector<int32_t> forward(const batch_t & b) {
+        const hparams_t & hp = net.hp;
+        const llama_model & M = net.m();
+        const shape_t sh = shape_of(b, mem);
+        GGML_ASSERT(sh.n <= n_max && sh.n_src == 0 && !sh.to_pool && b.topk == 0);
+        const int n = sh.n, nr = sh.nr;
+        const double t0 = now_s();
+
+        // inputs, and the embeddings looked up on the host
+        {
+            host_inputs_t h = host_inputs(b, sh);
+            upload(pos, h.pos);
+            upload(kv_idx, h.kv_idx);
+            upload(mask, h.mask);
+            upload(tree, h.tree);
+            upload(conv_idx, h.conv_idx);
+            upload(rows, h.rows);
+            upload(out_conv_idx, h.out_conv_idx);
+            const auto * tt = ggml_get_type_traits(M.tok_embd->type);
+            std::vector<float> e((size_t) hp.n_embd * n);
+            for (int i = 0; i < n; ++i) {
+                tt->to_float((const char *) M.tok_embd->data + (size_t) b.tok[i] * M.tok_embd->nb[1], e.data() + (size_t) i * hp.n_embd, hp.n_embd);
+            }
+            upload(x[0], e);
+        }
+
+        const int U = (int) units.size(), K = (int) slots.size(), C = (int) copied.size();
+        for (int k = 0; k < std::min(K, C); ++k) issue_copy(k);
+        int k_next = 0;  // copied units computed so far
+        for (int u = 0; u < U; ++u) {
+            const int s = slot_of[u];
+            ggml_context * c = arena_ctx(arena, 4096);
+            ggml_cgraph * gf = ggml_new_graph_custom(c, 4096, false);
+            inputs_t in = views(c, sh);
+            if (u < hp.n_layer) {
+                ggml_tensor * xi = ggml_view_2d(c, x[u % 2], hp.n_embd, n, hp.n_embd * sizeof(float), 0);
+                ggml_tensor * xo = build_layer(c, gf, net, mem, u, xi, in, sh, &staged);
+                if (u == hp.n_layer - 1) {
+                    xo = ggml_get_rows(c, rms(c, xo, M.output_norm, hp.eps), in.rows);
+                    ggml_build_forward_expand(gf, ggml_cpy(c, xo, ggml_view_2d(c, xr, hp.n_embd, nr, hp.n_embd * sizeof(float), 0)));
+                } else {
+                    ggml_build_forward_expand(gf, ggml_cpy(c, xo, ggml_view_2d(c, x[(u + 1) % 2], hp.n_embd, n, hp.n_embd * sizeof(float), 0)));
+                }
+            } else {
+                const int j = u - hp.n_layer;
+                ggml_tensor * w  = head[j];
+                ggml_tensor * xv = ggml_view_2d(c, xr, hp.n_embd, nr, hp.n_embd * sizeof(float), 0);
+                ggml_tensor * lg = ggml_mul_mat(c, w, xv);                                  // [rows_j, nr]
+                ggml_tensor * a  = ggml_argmax(c, lg);                                      // [nr]
+                ggml_tensor * mx = ggml_get_rows(c, ggml_reshape_3d(c, lg, 1, w->ne[1], nr), ggml_reshape_2d(c, a, 1, nr));
+                ggml_build_forward_expand(gf, ggml_cpy(c, a, ggml_view_1d(c, am, nr, (size_t) j * n_max * sizeof(int32_t))));
+                ggml_build_forward_expand(gf, ggml_cpy(c, ggml_reshape_1d(c, mx, nr), ggml_view_1d(c, val, nr, (size_t) j * n_max * sizeof(float))));
+            }
+            if (!ggml_gallocr_alloc_graph(galloc, gf)) DIE("streamer: graph allocation failed");
+            if (s >= 0) ggml_backend_event_wait(compute, ev_copied[s]);
+            if (ggml_backend_graph_compute_async(compute, gf) != GGML_STATUS_SUCCESS) DIE("streamer: compute failed");
+            if (s >= 0) {
+                ggml_backend_event_record(ev_free[s], compute);
+                if (k_next + K < C) {
+                    ggml_backend_event_wait(copy, ev_free[s]);
+                    issue_copy(k_next + K);
+                }
+                ++k_next;
+            }
+            ggml_free(c);
+        }
+        ggml_backend_synchronize(compute);
+
+        const int n_chunks = (int) head.size();
+        std::vector<int32_t> a((size_t) n_chunks * n_max);
+        std::vector<float>   v((size_t) n_chunks * n_max);
+        ggml_backend_tensor_get(am, a.data(), 0, a.size() * sizeof(int32_t));
+        ggml_backend_tensor_get(val, v.data(), 0, v.size() * sizeof(float));
+        std::vector<int32_t> out(nr);
+        for (int r = 0; r < nr; ++r) {
+            int best = 0;
+            for (int j = 1; j < n_chunks; ++j) if (v[(size_t) j * n_max + r] > v[(size_t) best * n_max + r]) best = j;
+            out[r] = a[(size_t) best * n_max + r] + (int32_t) head_row0[best];
+        }
+        tm.compute += now_s() - t0;
+        tm.calls++;
+        return out;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// batches
+
+// rows of [3 conv rows | n tokens] for a token, given the row of its parent (or -1 at the start)
+static void conv_window(std::vector<int32_t> & idx, const std::vector<int> & parent, int t, int R) {
+    // three predecessors along the path, oldest first; before the first token, the conv rows
+    int w[4];
+    w[3] = R + t;
+    int cur = t;
+    int before = 0;  // how many steps back past the first token we are
+    for (int j = 2; j >= 0; --j) {
+        if (before == 0 && parent[cur] >= 0) {
+            cur  = parent[cur];
+            w[j] = R + cur;
+        } else {
+            ++before;
+            w[j] = R - before;  // R - 1 is the newest conv row
+        }
+    }
+    idx.insert(idx.end(), w, w + 4);
+}
+
+// a forward over tokens that form a tree (parents index earlier tokens, -1 = after the committed
+// state), in depth-first order; `out` is the token whose state is committed (-1: none)
+static batch_t tree_batch(const std::vector<int32_t> & tok, const std::vector<int> & parent, int prefix_len, int out) {
+    const int n = (int) tok.size();
+    batch_t b;
+    b.tok = tok;
+    b.pos.resize(n);
+    b.kv_start = prefix_len;
+    b.n_kv     = prefix_len + n;
+    b.prefix   = prefix_len;
+    b.visible.resize(n);
+    std::vector<int> depth(n), n_children(n, 0), last_child(n, -1);
+    for (int t = 0; t < n; ++t) {
+        const int p = parent[t];
+        GGML_ASSERT(p < t);
+        depth[t]  = p < 0 ? 0 : depth[p] + 1;
+        b.pos[t]  = prefix_len + depth[t];
+        if (p >= 0) { n_children[p]++; last_child[p] = t; b.visible[t] = b.visible[p]; }
+        b.visible[t].push_back(prefix_len + t);
+    }
+    // stack slots: a node with several children keeps its state until its last child loads it
+    b.tree.assign(4 * n, -1);
+    std::vector<int> slot_of(n, -1), free_slots;
+    for (int t = 0; t < n; ++t) {
+        const int p = parent[t];
+        if (p < 0) {
+            GGML_ASSERT(t == 0);
+            b.tree[4 * t + 0] = 0;
+        } else if (p != t - 1) {
+            GGML_ASSERT(slot_of[p] >= 0);
+            b.tree[4 * t + 1] = slot_of[p];
+        }
+        if (p >= 0 && slot_of[p] >= 0 && last_child[p] == t) {
+            free_slots.push_back(slot_of[p]);
+            slot_of[p] = -1;
+        }
+        if (n_children[t] > 1) {
+            if (free_slots.empty()) free_slots.push_back(b.n_stack++);
+            slot_of[t] = free_slots.back();
+            free_slots.pop_back();
+            b.tree[4 * t + 2] = slot_of[t];
+        }
+        conv_window(b.conv_idx, parent, t, 3);
+    }
+    b.n_stack = std::max(b.n_stack, 1);
+    if (out >= 0) {
+        b.tree[4 * out + 3] = 0;
+        b.out_conv_idx.assign(b.conv_idx.begin() + 4 * out + 1, b.conv_idx.begin() + 4 * out + 4);
+    }
+    return b;
+}
+
+// depth-first order of a tree given in creation order (parents before children); returns order
+// (new -> old) and the parents in the new numbering
+static void dfs_order(const std::vector<int> & parent, std::vector<int> & order, std::vector<int> & new_parent) {
+    const int n = (int) parent.size();
+    std::vector<std::vector<int>> children(n);
+    std::vector<int> roots;
+    for (int i = 0; i < n; ++i) (parent[i] < 0 ? roots : children[parent[i]]).push_back(i);
+    order.clear();
+    std::vector<int> st(roots.rbegin(), roots.rend());
+    while (!st.empty()) {
+        const int i = st.back();
+        st.pop_back();
+        order.push_back(i);
+        for (auto it = children[i].rbegin(); it != children[i].rend(); ++it) st.push_back(*it);
+    }
+    std::vector<int> old_to_new(n);
+    for (int k = 0; k < n; ++k) old_to_new[order[k]] = k;
+    new_parent.resize(n);
+    for (int k = 0; k < n; ++k) new_parent[k] = parent[order[k]] < 0 ? -1 : old_to_new[parent[order[k]]];
+}
+
+// ---------------------------------------------------------------------------------------------
+// target
+
+struct target_t {
+    net_t &      net;
+    memory_t &   mem;
+    streamer_t * streamer = nullptr;
+    timing_t     tm;
+    std::vector<uint8_t> arena;
+
+    std::vector<int32_t> run(const batch_t & b) {
+        return streamer ? streamer->forward(b) : forward(net, mem, b, arena, &tm).argmax;
+    }
+
+    // runs tokens as a chain from the committed state at prefix_len and commits all of them;
+    // returns the argmax after the last one
+    int32_t prefill(const std::vector<int32_t> & tokens, int prefix_len, int chunk) {
+        int32_t next = -1;
+        for (int i0 = 0; i0 < (int) tokens.size(); i0 += chunk) {
+            const int n = std::min(chunk, (int) tokens.size() - i0);
+            std::vector<int32_t> tok(tokens.begin() + i0, tokens.begin() + i0 + n);
+            std::vector<int> parent(n);
+            for (int i = 0; i < n; ++i) parent[i] = i - 1;
+            batch_t b = tree_batch(tok, parent, prefix_len + i0, n - 1);
+            b.rows = {n - 1};
+            next = run(b)[0];
+        }
+        return next;
+    }
+
+    // runs chain + tree (creation order, chain first) and commits the chain; returns the greedy
+    // token after every node, in the given order
+    std::vector<int32_t> verify(const std::vector<int32_t> & tokens, const std::vector<int> & parents, int prefix_len, int chain_len) {
+        std::vector<int> order, par;
+        dfs_order(parents, order, par);
+        for (int i = 0; i < chain_len; ++i) GGML_ASSERT(order[i] == i);  // the chain stays first
+        std::vector<int32_t> tok(order.size());
+        for (size_t k = 0; k < order.size(); ++k) tok[k] = tokens[order[k]];
+        batch_t b = tree_batch(tok, par, prefix_len, chain_len - 1);
+        for (int k = chain_len - 1; k < (int) tok.size(); ++k) b.rows.push_back(k);
+        std::vector<int32_t> am = run(b);
+        std::vector<int32_t> greedy(tokens.size(), -1);
+        for (int k = chain_len - 1; k < (int) tok.size(); ++k) greedy[order[k]] = am[k - (chain_len - 1)];
+        return greedy;
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+// draft
+
+struct dnode_t {
+    int32_t token;
+    int     parent;
+    float   nll;
+    int     pos;
+    int     slot    = -1;     // pool slot of the state after this token, once expanded
+    int32_t top1    = -1;     // the draft's most likely next token, once expanded
+    int     kv      = -1;     // its K/V cell
+    bool    evicted = false;  // expanded but its state is gone: no more children
+};
+
+struct cand_t {
+    float nll; int parent; int32_t token;
+    bool operator>(const cand_t & o) const {
+        return nll != o.nll ? nll > o.nll : (parent != o.parent ? parent > o.parent : token > o.token);
+    }
+};
+
+struct drafter_t {
+    net_t &    net;
+    memory_t & mem;
+    int budget, depth, width, topk;
+    double min_gain = 0.0;
+    long n_early_stops = 0;
+    std::unordered_set<int32_t> eos;
+    timing_t tm;
+    std::vector<uint8_t> arena_chain, arena_level;
+
+    std::vector<dnode_t> nodes;
+    std::vector<cand_t>  heap;   // min-heap on nll via std::greater
+    std::vector<int>     free_slots;
+    int prefix_len = 0;
+
+    void heap_push(const cand_t & cnd) { heap.push_back(cnd); std::push_heap(heap.begin(), heap.end(), std::greater<>()); }
+    cand_t heap_pop() { std::pop_heap(heap.begin(), heap.end(), std::greater<>()); cand_t x = heap.back(); heap.pop_back(); return x; }
+
+    void push(const result_t & r, const std::vector<int> & batch, const std::vector<float> & parent_nll) {
+        for (size_t row = 0; row < batch.size(); ++row) {
+            const float * lp = r.top_lp.data() + row * topk;
+            nodes[batch[row]].top1 = r.top_ids[row * topk + (std::max_element(lp, lp + topk) - lp)];
+            if (!std::isfinite(parent_nll[row])) continue;
+            for (int j = 0; j < topk; ++j) {
+                const float lp = r.top_lp[row * topk + j];
+                if (!std::isfinite(lp)) continue;
+                heap_push({parent_nll[row] - lp, batch[row], r.top_ids[row * topk + j]});
+            }
+        }
+        if ((int) heap.size() > budget) {
+            std::sort(heap.begin(), heap.end(), [](const cand_t & a, const cand_t & b) { return b > a; });
+            heap.resize(budget);
+            std::make_heap(heap.begin(), heap.end(), std::greater<>());
+        }
+    }
+
+    // tokens/parents over what the target verifies: the chain (nodes 0..m-1, the root is m-1),
+    // then tree nodes in creation order
+    void build(int prefix, const std::vector<int32_t> & chain, std::vector<int32_t> & out_tok, std::vector<int> & out_par,
+               std::vector<int32_t> & out_top1) {
+        prefix_len = prefix;
+        nodes.clear();
+        heap.clear();
+        free_slots.clear();
+        for (int s = mem.n_pool - 2; s >= 0; --s) free_slots.push_back(s);  // the last slot is scratch
+        const int m = (int) chain.size();
+        for (int i = 0; i < m; ++i) nodes.push_back({chain[i], i - 1, 0.0f, prefix + i});
+        const int root = m - 1;
+        nodes[root].slot = free_slots.back();
+        free_slots.pop_back();
+
+        {
+            std::vector<int> parent(m);
+            for (int i = 0; i < m; ++i) parent[i] = i - 1;
+            batch_t b = tree_batch(chain, parent, prefix, root);
+            b.to_pool   = true;
+            b.out_slots = {nodes[root].slot};
+            b.rows      = {root};
+            b.topk      = topk;
+            for (int i = 0; i < m; ++i) nodes[i].kv = prefix + i;
+            result_t r = forward(net, mem, b, arena_chain, &tm);
+            push(r, {root}, {0.0f});
+        }
+        int kv_len = prefix + m;
+
+        std::vector<int> tree_nodes;
+        float threshold = INFINITY;
+        for (int level = 0; level < depth - 1; ++level) {
+            std::vector<int> batch;
+            while (!heap.empty() && (int) batch.size() < width) {
+                const cand_t cnd = heap_pop();
+                if (cnd.nll >= threshold) continue;
+                nodes.push_back({cnd.token, cnd.parent, cnd.nll, nodes[cnd.parent].pos + 1});
+                const int id = (int) nodes.size() - 1;
+                tree_nodes.push_back(id);
+                if ((int) tree_nodes.size() >= budget) {
+                    std::vector<float> nl;
+                    for (int i : tree_nodes) nl.push_back(nodes[i].nll);
+                    std::nth_element(nl.begin(), nl.begin() + budget - 1, nl.end());
+                    threshold = nl[budget - 1];
+                }
+                if (!eos.count(cnd.token) && !nodes[cnd.parent].evicted) batch.push_back(id);
+            }
+            if (batch.empty()) break;
+            // the batch's summed reach probability is the number of tokens it is expected to add to
+            // the accepted path (if the draft is calibrated); below min_gain a level costs more
+            // than it returns, and the popped nodes stay in the tree as leaves
+            double gain = 0;
+            for (int i : batch) gain += exp(-nodes[i].nll);
+            if (gain < min_gain) { n_early_stops++; break; }
+            expand(batch, kv_len);
+            kv_len += (int) batch.size();
+            evict();
+            if (heap.empty()) break;
+        }
+
+        // the budget most likely tree nodes, closed under parents
+        std::vector<int> by_nll = tree_nodes;
+        std::stable_sort(by_nll.begin(), by_nll.end(), [&](int a, int b) { return nodes[a].nll < nodes[b].nll; });
+        if ((int) by_nll.size() > budget) by_nll.resize(budget);
+        std::unordered_set<int> keep(by_nll.begin(), by_nll.end());
+        std::unordered_map<int, int> index;
+        for (int i = 0; i < m; ++i) index[i] = i;
+        out_tok.assign(chain.begin(), chain.end());
+        out_par.clear();
+        for (int i = 0; i < m; ++i) out_par.push_back(i - 1);
+        out_top1.assign(m, -1);
+        out_top1[root] = nodes[root].top1;
+        for (int i : tree_nodes) {
+            if (keep.count(i) && index.count(nodes[i].parent)) {
+                index[i] = (int) out_tok.size();
+                out_tok.push_back(nodes[i].token);
+                out_par.push_back(index[nodes[i].parent]);
+                out_top1.push_back(nodes[i].top1);
+            }
+        }
+    }
+
+    // every level runs `width` rows, padded with dummies that read and write the scratch pool
+    // slot and their own KV cell: one graph shape for all levels, so CUDA graphs are reused
+    void expand(const std::vector<int> & batch, int kv_len) {
+        const int n = width;
+        const int scratch = mem.n_pool - 1;
+        batch_t b;
+        b.to_pool   = true;
+        b.kv_start  = kv_len;
+        b.n_kv      = kv_len + n;
+        b.prefix    = prefix_len;
+        b.n_stack   = 1;
+        b.visible.resize(n);
+        b.tree.assign(4 * n, -1);
+        const int R = 3 * n;  // rows of the gathered parents' conv states
+        std::vector<float> parent_nll(batch.size());
+        for (int r = 0; r < (int) batch.size(); ++r) {
+            dnode_t & nd = nodes[batch[r]];
+            const int ps = nodes[nd.parent].slot;
+            GGML_ASSERT(ps >= 0);
+            nd.kv = kv_len + r;
+            b.tok.push_back(nd.token);
+            b.pos.push_back(nd.pos);
+            for (int j = batch[r]; j >= 0; j = nodes[j].parent) b.visible[r].push_back(nodes[j].kv);
+            b.src_slots.push_back(ps);
+            b.tree[4 * r + 0] = ps;
+            const int32_t w[4] = {3 * r, 3 * r + 1, 3 * r + 2, R + r};
+            b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
+            if (!eos.count(nd.token) && !free_slots.empty()) {
+                nd.slot = free_slots.back();
+                free_slots.pop_back();
+                b.tree[4 * r + 3] = nd.slot;
+                b.out_slots.push_back(nd.slot);
+                b.out_conv_idx.insert(b.out_conv_idx.end(), w + 1, w + 4);
+            }
+            b.rows.push_back(r);
+            parent_nll[r] = nd.slot >= 0 ? nd.nll : INFINITY;
+        }
+        for (int r = (int) batch.size(); r < n; ++r) {
+            b.tok.push_back(0);
+            b.pos.push_back(0);
+            b.visible[r] = {kv_len + r};
+            b.src_slots.push_back(scratch);
+            b.tree[4 * r + 0] = scratch;
+            const int32_t w[4] = {3 * r, 3 * r + 1, 3 * r + 2, R + r};
+            b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
+            b.tree[4 * r + 3] = scratch;
+            b.out_slots.push_back(scratch);
+            b.out_conv_idx.insert(b.out_conv_idx.end(), w + 1, w + 4);
+            b.rows.push_back(r);
+        }
+        b.topk = topk;
+        result_t res = forward(net, mem, b, arena_level, &tm);
+        push(res, batch, parent_nll);
+        for (int i : batch) if (nodes[i].slot < 0) nodes[i].evicted = true;
+    }
+
+    // free the states of expanded nodes with no pending children, then, if the pool still cannot
+    // hold the next batch, of those whose best pending child is least likely, never the parents
+    // of the candidates the next batch will pop
+    void evict() {
+        std::unordered_map<int, float> best;
+        for (const cand_t & cnd : heap) {
+            auto it = best.find(cnd.parent);
+            if (it == best.end() || cnd.nll < it->second) best[cnd.parent] = cnd.nll;
+        }
+        std::vector<cand_t> sorted = heap;
+        std::sort(sorted.begin(), sorted.end(), [](const cand_t & a, const cand_t & b) { return b > a; });
+        std::unordered_set<int> protect;
+        for (int i = 0; i < std::min<int>(width, (int) sorted.size()); ++i) protect.insert(sorted[i].parent);
+        std::vector<int> idle, worst;
+        for (int i = 0; i < (int) nodes.size(); ++i) {
+            if (nodes[i].slot < 0) continue;
+            if (!best.count(i)) idle.push_back(i);
+            else if (!protect.count(i)) worst.push_back(i);
+        }
+        const int short_by = std::min(width, mem.n_pool - 1) - (int) free_slots.size() - (int) idle.size();
+        std::stable_sort(worst.begin(), worst.end(), [&](int a, int b) { return best[a] > best[b]; });
+        if (short_by > 0 && (int) worst.size() > short_by) worst.resize(short_by);
+        if (short_by <= 0) worst.clear();
+        for (int i : idle)  { free_slots.push_back(nodes[i].slot); nodes[i].slot = -1; nodes[i].evicted = true; }
+        for (int i : worst) { free_slots.push_back(nodes[i].slot); nodes[i].slot = -1; nodes[i].evicted = true; }
+    }
+};
+
+// ---------------------------------------------------------------------------------------------
+
+static void accepted_path(const std::vector<int32_t> & tokens, const std::vector<int> & parents,
+                          const std::vector<int32_t> & greedy, int root, std::vector<int> & path, int32_t & bonus) {
+    std::unordered_map<int, std::unordered_map<int32_t, int>> children;
+    for (int i = root + 1; i < (int) parents.size(); ++i) children[parents[i]][tokens[i]] = i;
+    path.clear();
+    int cur = root;
+    while (true) {
+        auto it = children.find(cur);
+        if (it == children.end()) break;
+        auto jt = it->second.find(greedy[cur]);
+        if (jt == it->second.end()) break;
+        cur = jt->second;
+        path.push_back(cur);
+    }
+    bonus = greedy[cur];
+}
+
+static std::string piece(const llama_vocab * vocab, llama_token t) {
+    char buf[256];
+    const int n = llama_token_to_piece(vocab, t, buf, sizeof(buf), 0, true);
+    return n > 0 ? std::string(buf, n) : std::string();
+}
+
+static std::vector<llama_token> tokenize(const llama_vocab * vocab, const std::string & text, bool add_special) {
+    std::vector<llama_token> out(text.size() + 16);
+    int n = llama_tokenize(vocab, text.c_str(), (int) text.size(), out.data(), (int) out.size(), add_special, true);
+    if (n < 0) { out.resize(-n); n = llama_tokenize(vocab, text.c_str(), (int) text.size(), out.data(), (int) out.size(), add_special, true); }
+    out.resize(n);
+    return out;
+}
+
+// the target's own greedy decoding with stock llama.cpp (llama_context, llama_decode)
+static std::vector<llama_token> stock_greedy(llama_model * model, const std::vector<llama_token> & prompt, int n_gen, int n_ctx,
+                                             std::vector<float> & gap, const std::string & lora_path, float lora_scale) {
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx   = n_ctx;
+    cp.n_batch = 512;
+    cp.n_ubatch = 512;
+    llama_context * ctx = llama_init_from_model(model, cp);
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    llama_adapter_lora * adapter = nullptr;
+    if (!lora_path.empty()) {
+        adapter = llama_adapter_lora_init(model, lora_path.c_str());
+        if (!adapter) DIE("stock: cannot load %s", lora_path.c_str());
+        llama_set_adapters_lora(ctx, &adapter, 1, &lora_scale);
+    }
+    std::vector<llama_token> out;
+    std::vector<llama_token> toks = prompt;
+    llama_batch batch = llama_batch_get_one(toks.data(), (int) toks.size());
+    for (int i = 0; i < n_gen; ++i) {
+        if (llama_decode(ctx, batch)) DIE("llama_decode failed");
+        const float * logits = llama_get_logits_ith(ctx, -1);
+        const int nv = llama_vocab_n_tokens(vocab);
+        llama_token best = (llama_token) (std::max_element(logits, logits + nv) - logits);
+        float second = -INFINITY;
+        for (int j = 0; j < nv; ++j) if (j != best) second = std::max(second, logits[j]);
+        gap.push_back(logits[best] - second);
+        out.push_back(best);
+        if (llama_vocab_is_eog(vocab, best)) break;
+        toks = {best};
+        batch = llama_batch_get_one(toks.data(), 1);
+    }
+    llama_free(ctx);
+    if (adapter) llama_adapter_lora_free(adapter);
+    return out;
+}
+
+struct args_t {
+    std::string target, draft, lora, prompt, prompt_file, pool_type = "bf16";
+    float lora_scale = 1.0f;
+    // q8_0 suits A (long rows); B's rows are only rank wide, where q8_0's vector kernel idles most threads
+    std::string lora_type_a = "keep", lora_type_b = "f16";
+    double min_gain = 0.0;
+    int n_gen = 128, budget = 128, depth = 17, width = 8, pool = 16, topk = 16, n_ctx = 4096, chunk = 512, slots = 2;
+    int resident = 0;              // --stream: target layers kept in VRAM (-1: as many as fit)
+    int resident_margin = 192;     // MiB --resident auto leaves for compute buffers and CUDA graphs
+    bool resident_head = false;    // --stream: target lm_head kept in VRAM
+    bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
+};
+
+static args_t parse(int argc, char ** argv) {
+    args_t a;
+    for (int i = 1; i < argc; ++i) {
+        std::string s = argv[i];
+        auto next = [&]() -> std::string { if (i + 1 >= argc) DIE("missing value for %s", s.c_str()); return argv[++i]; };
+        if      (s == "-m")             a.target = next();
+        else if (s == "-md")            a.draft = next();
+        else if (s == "--lora")         a.lora = next();
+        else if (s == "--lora-scale")   a.lora_scale = std::stof(next());
+        else if (s == "--lora-type-a")  a.lora_type_a = next();
+        else if (s == "--lora-type-b")  a.lora_type_b = next();
+        else if (s == "-p")             a.prompt = next();
+        else if (s == "-f")             a.prompt_file = next();
+        else if (s == "-n")             a.n_gen = std::stoi(next());
+        else if (s == "--budget")       a.budget = std::stoi(next());
+        else if (s == "--depth")        a.depth = std::stoi(next());
+        else if (s == "--width")        a.width = std::stoi(next());
+        else if (s == "--pool")         a.pool = std::stoi(next());
+        else if (s == "--topk")         a.topk = std::stoi(next());
+        else if (s == "--pool-type")    a.pool_type = next();
+        else if (s == "--slots")        a.slots = std::stoi(next());
+        else if (s == "--resident")     { const std::string v = next(); a.resident = v == "auto" ? -1 : std::stoi(v); }
+        else if (s == "--resident-margin") a.resident_margin = std::stoi(next());
+        else if (s == "--resident-head") a.resident_head = true;
+        else if (s == "--min-gain")     a.min_gain = std::stod(next());
+        else if (s == "-c")             a.n_ctx = std::stoi(next());
+        else if (s == "--stream")       a.stream = true;
+        else if (s == "--draft-head-host") a.draft_head_host = true;
+        else if (s == "--chat")         a.chat = true;
+        else if (s == "--check-greedy") a.check = true;
+        else if (s == "--no-fuse")      a.no_fuse = true;
+        else if (s == "-v")             a.verbose = true;
+        else if (s == "--log")          a.log = true;
+        else DIE("unknown argument %s", s.c_str());
+    }
+    if (a.target.empty()) DIE("usage: %s -m target.gguf [-md draft.gguf] [--lora a.gguf] -p prompt ...", argv[0]);
+    if (!a.prompt_file.empty()) {
+        std::ifstream f(a.prompt_file);
+        std::stringstream ss; ss << f.rdbuf();
+        a.prompt = ss.str();
+    }
+    return a;
+}
+
+int main(int argc, char ** argv) {
+    args_t args = parse(argc, argv);
+    static bool log_all = args.log;
+    llama_log_set([](ggml_log_level level, const char * text, void *) {
+        if (log_all || level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
+    }, nullptr);
+    llama_backend_init();
+    ggml_backend_load_all();
+
+    ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
+    ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+
+    // free VRAM before anything is loaded: once the models are, cudaMemGetInfo under WSL can
+    // report 0 free with gigabytes unused, so --resident auto counts our own allocations instead
+    size_t free_at_start = 0, total_vram = 0;
+    ggml_backend_dev_memory(gpu_dev, &free_at_start, &total_vram);
+
+    auto make_net = [&](const std::string & path, bool stream, bool head_host, bool head_resident = false) {
+        net_t net;
+        net.lm = load_model(path, stream, head_host, head_resident);
+        net.hp = read_hparams(*net.lm);
+        ggml_backend_t backends[2] = { gpu, cpu };
+        net.sched = ggml_backend_sched_new(backends, nullptr, 2, GRAPH_MAX, false, true);
+        return net;
+    };
+
+    if (!args.stream && (args.resident != 0 || args.resident_head)) DIE("--resident and --resident-head need --stream");
+    net_t target = make_net(args.target, args.stream, false, args.resident_head);
+    net_t draft;
+    const bool self_draft = args.draft.empty();
+    if (!self_draft) {
+        draft = make_net(args.draft, false, args.draft_head_host);
+        if (!same_arch(target.hp, draft.hp)) DIE("draft and target architectures differ");
+    }
+    net_t & dnet = self_draft ? target : draft;
+    // only the draft: a streamed target multiplies staged copies, which are never adjacent, and a
+    // resident one keeps the per-linear products of stock llama.cpp it is checked against
+    if (!args.no_fuse) {
+        dnet.init_fused();
+        fprintf(stderr, "draft: %zu weight runs fused\n", dnet.fused.size());
+    }
+    lora_t lora;
+    if (!args.lora.empty()) {
+        auto lora_type = [](const std::string & t) {
+            if (t == "keep") return GGML_TYPE_COUNT;
+            if (t == "f32")  return GGML_TYPE_F32;
+            if (t == "f16")  return GGML_TYPE_F16;
+            if (t == "bf16") return GGML_TYPE_BF16;
+            if (t == "q8_0") return GGML_TYPE_Q8_0;
+            DIE("--lora-type-a/-b: keep, f32, f16, bf16 or q8_0");
+        };
+        lora.load(args.lora, dnet.m(), args.lora_scale, ggml_backend_dev_buffer_type(gpu_dev), lora_type(args.lora_type_a),
+                  lora_type(args.lora_type_b));
+        dnet.lora = &lora;
+    }
+
+    memory_t mem;
+    const ggml_type pool_type = args.pool_type == "f32" ? GGML_TYPE_F32 : args.pool_type == "bf16" ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+    mem.init(target.hp, args.n_ctx, args.pool + 1, pool_type, ggml_backend_dev_buffer_type(gpu_dev));
+    fprintf(stderr, "cache: %.2f GiB (n_ctx %d, pool %d)\n", ggml_backend_buffer_get_size(mem.buf) / 1073741824.0, mem.n_ctx, mem.n_pool);
+
+    const llama_vocab * vocab = llama_model_get_vocab(target.lm);
+    std::string text = args.prompt;
+    // the Qwen3.8 template's default rendering (reasoning_effort xhigh); the
+    // draft's LoRA is healed on prompts rendered this way
+    if (args.chat) text = "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, "
+                          "validate key assumptions, consider plausible alternatives, and prioritize correctness, "
+                          "consistency, and clarity in the final answer.<|im_end|>\n"
+                          "<|im_start|>user\n" + text + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+    std::vector<llama_token> prompt = tokenize(vocab, text, !args.chat);
+    fprintf(stderr, "prompt: %zu tokens\n", prompt.size());
+
+    target_t tgt{target, mem, nullptr, {}, {}};
+    std::unique_ptr<streamer_t> streamer;
+    if (args.stream) {
+        streamer.reset(new streamer_t{target, mem});
+        size_t budget = 0;
+        if (args.resident < 0) {
+            // free at start less what we have put in VRAM since, less a margin for the compute
+            // buffers and CUDA graphs allocated on first use; past the free VRAM the driver on
+            // Windows/WSL spills to host memory and every kernel slows several-fold
+            auto on_gpu = [](const net_t & n) {
+                size_t b = 0;
+                for (const auto & [name, t] : n.m().tensors_by_name) {
+                    if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) b += ggml_nbytes(t);
+                }
+                return b;
+            };
+            size_t used = on_gpu(target) + (self_draft ? 0 : on_gpu(draft)) + ggml_backend_buffer_get_size(mem.buf);
+            if (lora.buf) used += ggml_backend_buffer_get_size(lora.buf);
+            const size_t margin = (size_t) args.resident_margin << 20;
+            budget = free_at_start > used + margin ? free_at_start - used - margin : 0;
+            fprintf(stderr, "resident auto: %.0f MiB free at start, %.0f used by models, LoRA and cache, %.0f margin: "
+                    "%.0f MiB for the streamer\n", free_at_start / 1048576.0, used / 1048576.0, margin / 1048576.0,
+                    budget / 1048576.0);
+        }
+        streamer->init(gpu_dev, args.slots, std::max(args.chunk, args.budget + args.depth + 2), args.resident, budget);
+        tgt.streamer = streamer.get();
+    }
+    drafter_t drf{dnet, mem, args.budget, args.depth, args.width, args.topk, {}, {}, {}, {}};
+    for (int t = 0; t < llama_vocab_n_tokens(vocab); ++t) if (llama_vocab_is_eog(vocab, t)) drf.eos.insert(t);
+    drf.min_gain = args.min_gain;
+
+    const double t0 = now_s();
+    int32_t first = tgt.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk);
+    const double t_prefill = now_s() - t0;
+
+    int prefix_len = (int) prompt.size();
+    std::vector<int32_t> chain = {first};
+    std::vector<int32_t> out = {first};
+    int steps = 0;
+    double t_draft = 0, t_target = 0;
+    long accepted_total = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0;
+    double spec_len = 0;
+    if (args.verbose) fprintf(stderr, "%s", piece(vocab, first).c_str());
+    const double t1 = now_s();
+    while ((int) out.size() < args.n_gen && !drf.eos.count(out.back())) {
+        if (prefix_len + (int) chain.size() + std::max(args.budget, (args.depth - 1) * args.width) + 1 > mem.n_ctx) {
+            fprintf(stderr, "\ncontext full\n");
+            break;
+        }
+        const double a = now_s();
+        std::vector<int32_t> tree_tok;
+        std::vector<int> tree_par;
+        std::vector<int32_t> top1;
+        drf.build(prefix_len, chain, tree_tok, tree_par, top1);
+        const double b = now_s();
+        std::vector<int32_t> greedy = tgt.verify(tree_tok, tree_par, prefix_len, (int) chain.size());
+        const double c = now_s();
+        const size_t chain_len = chain.size();
+        std::vector<int> path;
+        int32_t bonus;
+        accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
+        for (size_t i = 0; i < top1.size(); ++i) {
+            if (top1[i] >= 0) { n_expanded++; n_agree += top1[i] == greedy[i]; }
+        }
+        {
+            // would a next tree drafted during this verification, assuming the draft's own
+            // most likely path and bonus, have been the right one?
+            std::unordered_map<int, std::unordered_map<int32_t, int>> kids;
+            for (size_t i = chain.size(); i < tree_tok.size(); ++i) kids[tree_par[i]][tree_tok[i]] = (int) i;
+            int cur = (int) chain.size() - 1;
+            std::vector<int> spath;
+            while (top1[cur] >= 0 && kids[cur].count(top1[cur])) { cur = kids[cur][top1[cur]]; spath.push_back(cur); }
+            const int32_t sbonus = top1[cur];
+            accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
+            n_spec_hit += spath == path && sbonus == bonus;
+            spec_len += (double) spath.size();
+        }
+        prefix_len += (int) chain.size();
+        chain.clear();
+        for (int i : path) chain.push_back(tree_tok[i]);
+        chain.push_back(bonus);
+        for (size_t i = 0; i < chain.size(); ++i) {
+            if (drf.eos.count(chain[i])) { chain.resize(i + 1); break; }
+        }
+        for (int32_t t : chain) {
+            out.push_back(t);
+            if (args.verbose) fprintf(stderr, "%s", piece(vocab, t).c_str());
+        }
+        steps++;
+        t_draft += b - a;
+        t_target += c - b;
+        accepted_total += (long) path.size();
+        if (args.verbose) {
+            fprintf(stderr, "\n  [step %d: %zu tree nodes, accepted %zu, draft %.0f ms, target %.0f ms]\n",
+                    steps, tree_tok.size() - chain_len, path.size(), (b - a) * 1e3, (c - b) * 1e3);
+        }
+    }
+    const double t_gen = now_s() - t1;
+    if ((int) out.size() > args.n_gen) out.resize(args.n_gen);
+
+    std::string generated;
+    for (int32_t t : out) generated += piece(vocab, t);
+    printf("%s\n", generated.c_str());
+
+    fprintf(stderr, "\nprefill %.2f s (%zu tokens)\n", t_prefill, prompt.size());
+    fprintf(stderr, "generated %zu tokens in %.2f s: %.2f tok/s, %d steps, %.2f tokens/step (%.2f accepted)\n",
+            out.size(), t_gen, out.size() / t_gen, steps, steps ? (double) (out.size() - 1) / steps : 0.0,
+            steps ? (double) accepted_total / steps : 0.0);
+    fprintf(stderr, "drafting stopped early (expected gain < %.2f) at %ld of %d steps\n", args.min_gain, drf.n_early_stops, steps);
+    fprintf(stderr, "the draft's own path and bonus were exactly right at %ld of %d steps (its path averaged %.1f tokens)\n",
+            n_spec_hit, steps, steps ? spec_len / steps : 0.0);
+    fprintf(stderr, "draft top-1 = target greedy at %ld of %ld expanded nodes (%.3f)\n", n_agree, n_expanded,
+            n_expanded ? (double) n_agree / n_expanded : 0.0);
+    fprintf(stderr, "per step: draft %.0f ms (%d forwards: build %.1f, alloc %.1f, compute %.1f ms each), target %.0f ms\n",
+            steps ? t_draft / steps * 1e3 : 0.0, drf.tm.calls, drf.tm.calls ? drf.tm.build / drf.tm.calls * 1e3 : 0.0,
+            drf.tm.calls ? drf.tm.alloc / drf.tm.calls * 1e3 : 0.0, drf.tm.calls ? drf.tm.compute / drf.tm.calls * 1e3 : 0.0,
+            steps ? t_target / steps * 1e3 : 0.0);
+
+    if (args.check) {
+        std::vector<float> gap;
+        // with a self-draft the LoRA is part of the model being checked
+        std::vector<llama_token> ref = stock_greedy(target.lm, prompt, (int) out.size(), args.n_ctx, gap,
+                                                    self_draft ? args.lora : std::string(), args.lora_scale);
+        size_t same = 0;
+        while (same < ref.size() && same < out.size() && ref[same] == out[same]) ++same;
+        fprintf(stderr, "greedy check: %zu of %zu tokens match the target's own greedy decoding%s\n", same, out.size(),
+                same == out.size() ? "" : " (first difference shown below)");
+        if (same < out.size() && same < ref.size()) {
+            fprintf(stderr, "  specexec: '%s' | stock: '%s' (stock's top-2 logit gap there: %.4f)\n",
+                    piece(vocab, out[same]).c_str(), piece(vocab, ref[same]).c_str(), gap[same]);
+        }
+    }
+
+    ggml_backend_sched_free(target.sched);
+    if (!self_draft) ggml_backend_sched_free(draft.sched);
+    ggml_backend_buffer_free(mem.buf);
+    ggml_free(mem.ctx);
+    return 0;
+}

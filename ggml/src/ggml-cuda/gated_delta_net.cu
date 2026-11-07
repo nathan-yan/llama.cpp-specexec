@@ -175,6 +175,215 @@ gated_delta_net_cuda(const float * q,
     }
 }
 
+
+// tree mode (ggml_gated_delta_net_tree): one sequence; per token, tree[4*t..] = {in_state, load_stack,
+// save_stack, out_slot} picks the starting state and where the result is kept. Same thread layout
+// as the chain kernel: a CTA owns some state columns of one head, so the stack slots it writes are
+// only read back by itself and no synchronization is needed.
+static __device__ __forceinline__ float gdn_load(float x)       { return x; }
+static __device__ __forceinline__ float gdn_load(half x)        { return __half2float(x); }
+static __device__ __forceinline__ float gdn_load(nv_bfloat16 x) { return __bfloat162float(x); }
+template <typename T> static __device__ __forceinline__ T gdn_store(float x);
+template <> __device__ __forceinline__ float       gdn_store<float>(float x)       { return x; }
+template <> __device__ __forceinline__ half        gdn_store<half>(float x)        { return __float2half(x); }
+template <> __device__ __forceinline__ nv_bfloat16 gdn_store<nv_bfloat16>(float x) { return __float2bfloat16(x); }
+
+// T: the type of states_in/states_out (the pool form reads and writes the same pool, any T;
+// otherwise states_out is the f32 tail of dst)
+template <int S_v, bool KDA, typename T, int cols_per_warp = gdn_cols_per_warp>
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+gated_delta_net_tree_cuda(const float * q,
+                          const float * k,
+                          const float * v,
+                          const float * g,
+                          const float * beta,
+                          const T *     states_in,
+                          const int   * tree,
+                          float *       dst,
+                          T *           states_out,
+                          float *       stack,
+                          int64_t       H,
+                          int64_t       n_tokens,
+                          int64_t       sq1,
+                          int64_t       sq2,
+                          int64_t       sv1,
+                          int64_t       sv2,
+                          int64_t       sb1,
+                          int64_t       sb2,
+                          int64_t       state_in_stride,
+                          int64_t       out_stride,
+                          const uint3   neqk1_magic,
+                          float         scale) {
+    const uint32_t h_idx = blockIdx.x;
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v;
+    constexpr int lanes_per_col = warp_size / cols_per_warp;
+    constexpr int rows_per_lane = S_v / lanes_per_col;
+
+    const int lane        = threadIdx.x;
+    const int col_in_warp = lane / lanes_per_col;
+    const int lane_in_col = lane - col_in_warp * lanes_per_col;
+    const int col = (blockIdx.z * blockDim.y + threadIdx.y) * cols_per_warp + col_in_warp;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+
+    const int64_t D         = H * S_v * S_v;
+    const int64_t head_col  = h_idx * S_v * S_v + col * S_v;   // this thread's column within one state
+
+    float * attn_data = dst + h_idx * S_v;
+
+    float s_shard[rows_per_lane];
+
+    ggml_cuda_pdl_sync();
+
+    for (int t = 0; t < n_tokens; t++) {
+        const int4 node = ((const int4 *) tree)[t];
+
+        if (node.x >= 0) {
+            const T * src = states_in + node.x * state_in_stride + head_col;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r] = gdn_load(src[r * lanes_per_col + lane_in_col]);
+            }
+        } else if (node.y >= 0) {
+            const float * src = stack + node.y * D + head_col;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r] = src[r * lanes_per_col + lane_in_col];
+            }
+        }
+
+        const float * q_t = q + t * sq2 + iq1 * sq1;
+        const float * k_t = k + t * sq2 + iq1 * sq1;
+        const float * v_t = v + t * sv2 + h_idx * sv1;
+
+        const int64_t gb_offset = t * sb2 + h_idx * sb1;
+        const float beta_val = beta[gb_offset];
+        const float * g_t    = g + gb_offset * (KDA ? S_v : 1);
+
+        float k_reg[rows_per_lane];
+        float q_reg[rows_per_lane];
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            const int i = r * lanes_per_col + lane_in_col;
+            k_reg[r] = k_t[i];
+            q_reg[r] = q_t[i];
+        }
+
+        float attn_partial = 0.0f;
+        if constexpr (!KDA) {
+            const float g_val = expf(*g_t);
+
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                kv_shard += s_shard[r] * k_reg[r];
+            }
+            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+            const float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                s_shard[r]  = g_val * s_shard[r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[r] * q_reg[r];
+            }
+        } else {
+            float kv_shard = 0.0f;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * lanes_per_col + lane_in_col;
+                kv_shard += expf(g_t[i]) * s_shard[r] * k_reg[r];
+            }
+            const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
+            const float delta_col = (v_t[col] - kv_col) * beta_val;
+
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                const int i = r * lanes_per_col + lane_in_col;
+                s_shard[r]  = expf(g_t[i]) * s_shard[r] + k_reg[r] * delta_col;
+                attn_partial += s_shard[r] * q_reg[r];
+            }
+        }
+
+        const float attn_col = warp_reduce_sum<lanes_per_col>(attn_partial);
+        if (lane_in_col == 0) {
+            attn_data[col] = attn_col * scale;
+        }
+        attn_data += S_v * H;
+
+        if (node.z >= 0) {
+            float * o = stack + node.z * D + head_col;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                o[r * lanes_per_col + lane_in_col] = s_shard[r];
+            }
+        }
+        if (node.w >= 0) {
+            T * o = states_out + node.w * out_stride + head_col;
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                o[r * lanes_per_col + lane_in_col] = gdn_store<T>(s_shard[r]);
+            }
+        }
+    }
+}
+
+template <bool KDA, typename T>
+static void launch_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src_q     = dst->src[0];
+    const ggml_tensor * src_v     = dst->src[2];
+    const ggml_tensor * src_g     = dst->src[3];
+    const ggml_tensor * src_beta  = dst->src[4];
+    const ggml_tensor * src_state = dst->src[5];
+    const ggml_tensor * src_tree  = dst->src[6];
+
+    const int64_t S_v      = src_v->ne[0];
+    const int64_t H        = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_out    = ggml_get_op_params_i32(dst, 1);
+    const bool    pool     = ggml_get_op_params_i32(dst, 3) != 0;
+
+    GGML_ASSERT(ggml_are_same_stride(src_q, dst->src[1]));
+    GGML_ASSERT(src_q->nb[0] == sizeof(float) && src_v->nb[0] == sizeof(float));
+
+    float * dst_d      = (float *) dst->data;
+    float * tail       = dst_d + S_v * H * n_tokens;
+    float * stack      = tail + n_out * S_v * S_v * H;
+    // pool form: output states go back into the pool (in place), else to the f32 tail of dst
+    T *     states_out = pool ? (T *) src_state->data : (T *) tail;
+    GGML_ASSERT((pool || std::is_same<T, float>::value));
+
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const int nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    int num_warps = 4;
+    while (num_warps > 1 && H*(S_v / (gdn_cols_per_warp * num_warps)) < nsm) {
+        num_warps /= 2;
+    }
+    const dim3 grid_dims(H, 1, (S_v + gdn_cols_per_warp * num_warps - 1) / (gdn_cols_per_warp * num_warps));
+    const dim3 block_dims(warp_size <= S_v ? warp_size : S_v, num_warps, 1);
+
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+#define GDN_TREE_ARGS \
+        (const float *) src_q->data, (const float *) dst->src[1]->data, (const float *) src_v->data, \
+        (const float *) src_g->data, (const float *) src_beta->data, (const T *) src_state->data, \
+        (const int *) src_tree->data, dst_d, states_out, stack, H, n_tokens, \
+        (int64_t) (src_q->nb[1] / sizeof(float)), (int64_t) (src_q->nb[2] / sizeof(float)), \
+        (int64_t) (src_v->nb[1] / sizeof(float)), (int64_t) (src_v->nb[2] / sizeof(float)), \
+        (int64_t) (src_beta->nb[1] / sizeof(float)), (int64_t) (src_beta->nb[2] / sizeof(float)), \
+        (int64_t) (src_state->nb[3] / sizeof(T)), pool ? (int64_t) (src_state->nb[3] / sizeof(T)) : (int64_t) S_v * S_v * H, \
+        init_fastdiv_values(src_q->ne[1]), 1.0f / sqrtf((float) S_v)
+
+    switch (S_v) {
+        case 16:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<16,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
+        case 32:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<32,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
+        case 64:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<64,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
+        case 128: ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<128, KDA, T>, launch_params, GDN_TREE_ARGS); break;
+        default:  GGML_ABORT("fatal error");
+    }
+#undef GDN_TREE_ARGS
+}
+
 template <bool KDA, bool keep_rs_t>
 static void launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -335,6 +544,16 @@ static void ggml_cuda_op_gated_delta_net_impl(
 }
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (dst->src[6] != nullptr) {
+        const bool kda = dst->src[3]->ne[0] == dst->src[2]->ne[0];
+        switch (dst->src[5]->type) {
+            case GGML_TYPE_F32:  kda ? launch_gated_delta_net_tree<true, float>(ctx, dst)       : launch_gated_delta_net_tree<false, float>(ctx, dst);       break;
+            case GGML_TYPE_F16:  kda ? launch_gated_delta_net_tree<true, half>(ctx, dst)        : launch_gated_delta_net_tree<false, half>(ctx, dst);        break;
+            case GGML_TYPE_BF16: kda ? launch_gated_delta_net_tree<true, nv_bfloat16>(ctx, dst) : launch_gated_delta_net_tree<false, nv_bfloat16>(ctx, dst); break;
+            default: GGML_ABORT("unsupported state type");
+        }
+        return;
+    }
     ggml_cuda_op_gated_delta_net_impl(ctx, dst, nullptr);
 }
 
