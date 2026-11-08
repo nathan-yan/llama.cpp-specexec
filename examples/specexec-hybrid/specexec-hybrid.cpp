@@ -382,7 +382,8 @@ static std::vector<int> resident_layers(const std::vector<size_t> & sz, int n, s
 
 // stream: the decoder matrices and, unless `head_resident`, the lm_head go to pinned host
 // memory (the streamer copies the layers it keeps resident into VRAM itself)
-static llama_model * load_model(const std::string & path, bool stream, bool head_host, bool head_resident = false) {
+static llama_model * load_model(const std::string & path, bool stream, bool head_host, bool head_resident = false,
+                                bool load_mtp = false) {
     ggml_backend_dev_t gpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!gpu) DIE("no GPU device");
     static std::vector<std::string> patterns;  // overrides keep pointers to these
@@ -404,6 +405,7 @@ static llama_model * load_model(const std::string & path, bool stream, bool head
     mp.load_mode             = LLAMA_LOAD_MODE_NONE;  // pinned host buffers, not the file mapping
     mp.lazy_mode             = LLAMA_LAZY_MODE_OFF;
     mp.tensor_buft_overrides = ov.data();
+    mp.load_mtp              = load_mtp;
     llama_model * m = llama_model_load_from_file(path.c_str(), mp);
     if (!m) DIE("failed to load %s", path.c_str());
     return m;
@@ -444,6 +446,24 @@ struct memory_t {
         ggml_backend_buffer_clear(buf, 0);
     }
 
+    // --mtp: K/V of the draft's MTP block, layer index n_layer, n_mtp cells. Cell q < the committed
+    // length C holds the pair (h_{q-1}, t_q) at position q; the draft row at KV cell k puts its
+    // pair with its j-th most likely child at cell C + K (k - C + 1) + j (drafter_t::mtp_cell)
+    ggml_context *        mtp_ctx = nullptr;
+    ggml_backend_buffer_t mtp_buf = nullptr;
+    int n_mtp = 0;
+    void init_mtp(const hparams_t & hp, ggml_backend_buffer_type_t buft, int n_cells) {
+        n_mtp = GGML_PAD(n_cells, 256);
+        ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+        mtp_ctx = ggml_init(ip);
+        const int kv_dim = hp.head_dim * hp.n_head_kv;
+        k.push_back(ggml_new_tensor_2d(mtp_ctx, GGML_TYPE_F16, kv_dim, n_mtp));
+        v.push_back(ggml_new_tensor_2d(mtp_ctx, GGML_TYPE_F16, kv_dim, n_mtp));
+        mtp_buf = ggml_backend_alloc_ctx_tensors_from_buft(mtp_ctx, buft);
+        if (!mtp_buf) DIE("failed to allocate the MTP cache");
+        ggml_backend_buffer_clear(mtp_buf, 0);
+    }
+
     void clear_committed() const {
         // zero the committed recurrent state (a new sequence); the KV is masked by position
         std::vector<uint8_t> zeros;
@@ -477,12 +497,21 @@ struct batch_t {
     std::vector<int64_t> out_slots;           // pool slot per output state
     std::vector<int32_t> rows;                // tokens whose next-token distribution is needed
     int topk = 0;                             // 0: argmax per row; >0: top-k log-probs per row
+    // --mtp (needs topk > 0): per row and each of its mtp_k most likely next tokens, the MTP block on
+    // (the row's hidden state, that token) at the row's position + 1, K/V into MTP cell mtp_cell
+    // (row-major, mtp_k per row); it sees MTP cells [0, mtp_prefix) and mtp_visible
+    int mtp_k = 1;
+    std::vector<int32_t> mtp_cell;
+    std::vector<std::vector<int>> mtp_visible;
+    int mtp_prefix = 0;
 };
 
 struct result_t {
     std::vector<int32_t> argmax;              // per row
     std::vector<int32_t> top_ids;             // topk per row
     std::vector<float>   top_lp;
+    std::vector<int32_t> mtp_tok;             // --mtp: per row and j, the token the MTP block was given
+    std::vector<int32_t> mtp_guess;           // and its argmax: the guess for that token's successor
 };
 
 struct inputs_t {
@@ -688,6 +717,57 @@ static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t
     return ggml_add(c, cur, res);
 }
 
+// the MTP block (layer n_layer) on hidden states h [n_embd, n] (after output_norm) and the next
+// tokens' ids: its K/V go to the MTP cache; returns the normed state the lm_head reads
+static ggml_tensor * mtp_block(ggml_context * c, ggml_cgraph * gf, const net_t & net, const memory_t & mem,
+                               ggml_tensor * h, ggml_tensor * tok, const inputs_t & in, const shape_t & sh) {
+    const hparams_t & hp = net.hp;
+    const int il = hp.n_layer;
+    const llama_layer & L = net.m().layers[il];
+    ggml_tensor * e = ggml_get_rows(c, net.m().tok_embd, tok);
+    ggml_tensor * x = ggml_concat(c, rms(c, e, L.nextn.enorm, hp.eps), rms(c, h, L.nextn.hnorm, hp.eps), 0);
+    x = net.mm(c, L.nextn.eh_proj, L.nextn.eh_proj, x);
+    x = build_layer(c, gf, net, mem, il, x, in, sh, nullptr);
+    return rms(c, x, L.nextn.shared_head_norm ? L.nextn.shared_head_norm : net.m().output_norm, hp.eps);
+}
+
+struct mtp_inputs_t { inputs_t in; shape_t sh; std::vector<int32_t> pos; std::vector<int64_t> kv_idx; std::vector<ggml_fp16_t> mask; };
+
+// rows at positions `pos` writing MTP cells `cell`, each seeing cells [0, prefix) and its `visible`
+static mtp_inputs_t mtp_inputs(ggml_context * c, const memory_t & mem, const std::vector<int> & pos, const std::vector<int32_t> & cell,
+                               int prefix, const std::vector<std::vector<int>> & visible) {
+    mtp_inputs_t m;
+    const int n = (int) pos.size();
+    int hi = prefix;
+    for (int i = 0; i < n; ++i) hi = std::max(hi, cell[i] + 1);
+    m.sh = {};
+    m.sh.n = n;
+    m.sh.n_kv = std::min(mem.n_mtp, (int) GGML_PAD(hi, 256));
+    GGML_ASSERT(hi <= mem.n_mtp);
+    auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
+    m.in.pos    = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
+    m.in.kv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, n));
+    m.in.mask   = input(ggml_new_tensor_2d(c, GGML_TYPE_F16, m.sh.n_kv, n));
+    m.pos.assign(4 * n, 0);
+    for (int i = 0; i < n; ++i) m.pos[i] = m.pos[n + i] = m.pos[2 * n + i] = pos[i];
+    m.kv_idx.assign(cell.begin(), cell.end());
+    m.mask.assign((size_t) m.sh.n_kv * n, ggml_fp32_to_fp16(-INFINITY));
+    const ggml_fp16_t zero = ggml_fp32_to_fp16(0.0f);
+    for (int i = 0; i < n; ++i) {
+        ggml_fp16_t * row = m.mask.data() + (size_t) i * m.sh.n_kv;
+        std::fill(row, row + prefix, zero);
+        for (int j : visible[i]) row[j] = zero;
+    }
+    return m;
+}
+
+// an input the graph does not use (the mask, when only the K/V writes are built) has no buffer
+static void mtp_upload(const mtp_inputs_t & m) {
+    if (m.in.pos->buffer)    upload(m.in.pos, m.pos);
+    if (m.in.kv_idx->buffer) upload(m.in.kv_idx, m.kv_idx);
+    if (m.in.mask->buffer)   upload(m.in.mask, m.mask);
+}
+
 static constexpr int GRAPH_MAX   = 32768;
 static constexpr int HEAD_CHUNK  = 128;   // rows per lm_head chunk when only the argmax is kept
 
@@ -740,7 +820,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
     x = ggml_get_rows(c, rms(c, x, M.output_norm, hp.eps), in.rows);           // [n_embd, nr]
 
     std::vector<ggml_tensor *> outs;
-    ggml_tensor * top_ids = nullptr, * top_lp = nullptr;
+    ggml_tensor * top_ids = nullptr, * top_lp = nullptr, * probs = nullptr;
     if (b.topk == 0) {
         for (int r0 = 0; r0 < nr; r0 += HEAD_CHUNK) {
             const int rn = std::min(HEAD_CHUNK, nr - r0);
@@ -751,13 +831,37 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
             outs.push_back(am);
         }
     } else {
-        ggml_tensor * probs = ggml_soft_max(c, net.mm(c, M.output, M.output, x));     // [V, nr]
+        probs = ggml_soft_max(c, net.mm(c, M.output, M.output, x));                   // [V, nr]
         top_ids = ggml_top_k(c, probs, b.topk);                                         // [k, nr]
         top_lp  = ggml_log(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, hp.n_vocab, nr), top_ids));
         ggml_set_output(top_ids);
         ggml_set_output(top_lp);
         ggml_build_forward_expand(gf, top_ids);
         ggml_build_forward_expand(gf, top_lp);
+    }
+    ggml_tensor * mtp_tok = nullptr, * mtp_guess = nullptr;
+    mtp_inputs_t mi;
+    ggml_tensor * mtp_hidx = nullptr;
+    std::vector<int32_t> hidx;
+    if (!b.mtp_cell.empty()) {
+        const int K = b.mtp_k;
+        GGML_ASSERT(probs && (int) b.mtp_cell.size() == K * nr);
+        std::vector<int> mpos(K * nr);
+        for (int r = 0; r < nr; ++r) for (int j = 0; j < K; ++j) { mpos[r * K + j] = b.pos[b.rows[r]] + 1; hidx.push_back(r); }
+        mi = mtp_inputs(c, mem, mpos, b.mtp_cell, b.mtp_prefix, b.mtp_visible);
+        ggml_tensor * hx = x;
+        if (K == 1) {
+            mtp_tok = ggml_argmax(c, probs);                                           // [nr]
+        } else {
+            mtp_tok  = ggml_reshape_1d(c, ggml_cont(c, ggml_top_k(c, probs, K)), K * nr);  // [K * nr], any order per row
+            mtp_hidx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, K * nr));
+            hx = ggml_get_rows(c, x, mtp_hidx);
+        }
+        ggml_tensor * hm = mtp_block(c, gf, net, mem, hx, mtp_tok, mi.in, mi.sh);
+        mtp_guess = ggml_argmax(c, net.mm(c, M.output, M.output, hm));
+        ggml_set_output(mtp_tok);
+        ggml_set_output(mtp_guess);
+        ggml_build_forward_expand(gf, mtp_guess);
     }
     const double t1 = now_s();
 
@@ -766,6 +870,8 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
 
     upload(tok, b.tok);
     upload_all(in, host_inputs(b, sh));
+    if (mtp_tok) mtp_upload(mi);
+    if (mtp_hidx) upload(mtp_hidx, hidx);
     if (ggml_backend_sched_graph_compute(net.sched, gf) != GGML_STATUS_SUCCESS) DIE("compute failed");
 
     result_t r;
@@ -779,6 +885,12 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         r.top_lp.resize((size_t) b.topk * nr);
         ggml_backend_tensor_get(top_ids, r.top_ids.data(), 0, ggml_nbytes(top_ids));
         ggml_backend_tensor_get(top_lp,  r.top_lp.data(),  0, ggml_nbytes(top_lp));
+    }
+    if (mtp_tok) {
+        r.mtp_tok.resize(b.mtp_cell.size());
+        r.mtp_guess.resize(b.mtp_cell.size());
+        ggml_backend_tensor_get(mtp_tok,   r.mtp_tok.data(),   0, ggml_nbytes(mtp_tok));
+        ggml_backend_tensor_get(mtp_guess, r.mtp_guess.data(), 0, ggml_nbytes(mtp_guess));
     }
     const double t3 = now_s();
     ggml_backend_sched_reset(net.sched);
@@ -950,6 +1062,12 @@ struct streamer_t {
     }
 
     // k-th copied unit
+    // the last forward's hidden states (after output_norm) of its output rows
+    void get_h(std::vector<float> & h, int nr) const {
+        h.resize((size_t) nr * net.hp.n_embd);
+        ggml_backend_tensor_get(xr, h.data(), 0, h.size() * sizeof(float));
+    }
+
     void issue_copy(int k) {
         const int u = copied[k];
         for (const piece_t & p : units[u]) ggml_backend_tensor_set_async(copy, p.dev, p.host, 0, p.bytes);
@@ -1182,7 +1300,8 @@ struct target_t {
 
     // runs tokens as a chain from the committed state at prefix_len and commits all of them;
     // returns the argmax after the last one
-    int32_t prefill(const std::vector<int32_t> & tokens, int prefix_len, int chunk) {
+    // h (--mtp, streamed only): every token's hidden state, appended
+    int32_t prefill(const std::vector<int32_t> & tokens, int prefix_len, int chunk, std::vector<float> * h = nullptr) {
         int32_t next = -1;
         for (int i0 = 0; i0 < (int) tokens.size(); i0 += chunk) {
             const int n = std::min(chunk, (int) tokens.size() - i0);
@@ -1191,14 +1310,27 @@ struct target_t {
             for (int i = 0; i < n; ++i) parent[i] = i - 1;
             batch_t b = tree_batch(tok, parent, prefix_len + i0, n - 1);
             b.rows = {n - 1};
-            next = run(b)[0];
+            if (h) {
+                GGML_ASSERT(streamer);
+                b.rows.resize(n);
+                for (int i = 0; i < n; ++i) b.rows[i] = i;
+            }
+            next = run(b).back();
+            if (h) {
+                std::vector<float> hc;
+                streamer->get_h(hc, n);
+                h->insert(h->end(), hc.begin(), hc.end());
+            }
         }
         return next;
     }
 
     // runs chain + tree (creation order, chain first) and commits the chain; returns the greedy
     // token after every node, in the given order
-    std::vector<int32_t> verify(const std::vector<int32_t> & tokens, const std::vector<int> & parents, int prefix_len, int chain_len) {
+    // h (--mtp, streamed only): per token in the given order, its hidden state (the chain's
+    // root and the tree; earlier chain tokens are left zero)
+    std::vector<int32_t> verify(const std::vector<int32_t> & tokens, const std::vector<int> & parents, int prefix_len, int chain_len,
+                                std::vector<float> * h = nullptr) {
         std::vector<int> order, par;
         dfs_order(parents, order, par);
         for (int i = 0; i < chain_len; ++i) GGML_ASSERT(order[i] == i);  // the chain stays first
@@ -1209,6 +1341,16 @@ struct target_t {
         std::vector<int32_t> am = run(b);
         std::vector<int32_t> greedy(tokens.size(), -1);
         for (int k = chain_len - 1; k < (int) tok.size(); ++k) greedy[order[k]] = am[k - (chain_len - 1)];
+        if (h) {
+            GGML_ASSERT(streamer);
+            const int E = net.hp.n_embd, nr = (int) tok.size() - (chain_len - 1);
+            std::vector<float> hr;
+            streamer->get_h(hr, nr);
+            h->assign(tokens.size() * E, 0.0f);
+            for (int k = chain_len - 1; k < (int) tok.size(); ++k) {
+                std::copy_n(hr.begin() + (size_t) (k - (chain_len - 1)) * E, E, h->begin() + (size_t) order[k] * E);
+            }
+        }
         return greedy;
     }
 };
@@ -1225,6 +1367,11 @@ struct dnode_t {
     int32_t top1    = -1;     // the draft's most likely next token, once expanded
     int     kv      = -1;     // its K/V cell
     bool    evicted = false;  // expanded but its state is gone: no more children
+    // --mtp
+    int32_t guess     = -1;   // the MTP block's guess for this node's most likely child
+    int     mtp_cell  = -1;   // the MTP cell of this node's own pair (its parent's row, this token)
+    int32_t mtp_tok[4]   = {-1, -1, -1, -1};  // once expanded: the tokens its MTP rows were given
+    int32_t mtp_guess[4] = {-1, -1, -1, -1};  // and each row's guess for the child after that token
 };
 
 struct cand_t {
@@ -1242,31 +1389,127 @@ struct drafter_t {
     long n_early_stops = 0;
     std::unordered_set<int32_t> eos;
     timing_t tm;
-    std::vector<uint8_t> arena_chain, arena_level;
+    std::vector<uint8_t> arena_chain, arena_level, arena_commit;
+
+    // --mtp: each expanded node's MTP row guesses the child of its top-1 child; when that child is
+    // expanded, the guess runs right after it in the same forward (continuing its state), so one
+    // forward expands two levels when the guess is in the child's top-k. The guess only picks
+    // which token to try: its probability is the draft's own, from the child's row
+    bool mtp = false;
+    int mtp_k = 1;                // MTP rows per expanded node: its mtp_k most likely children
+    std::vector<float> chain_h;   // per chain token, the target's hidden state at the position before it
+    long n_guess = 0, n_guess_hit = 0, n_guess_top1 = 0, n_level_fwd = 0, n_level_nodes = 0;
 
     std::vector<dnode_t> nodes;
     std::vector<cand_t>  heap;   // min-heap on nll via std::greater
     std::vector<int>     free_slots;
-    int prefix_len = 0;
+    std::vector<int>     tree_nodes;
+    float threshold = INFINITY;
+    int prefix_len = 0, root = 0;
+
+    int rows_per_level() const { return mtp ? 2 * width : width; }
+    int mtp_cell(int kv, int j) const { const int C = prefix_len + root + 1; return C + mtp_k * (kv - C + 1) + j; }
 
     void heap_push(const cand_t & cnd) { heap.push_back(cnd); std::push_heap(heap.begin(), heap.end(), std::greater<>()); }
     cand_t heap_pop() { std::pop_heap(heap.begin(), heap.end(), std::greater<>()); cand_t x = heap.back(); heap.pop_back(); return x; }
 
-    void push(const result_t & r, const std::vector<int> & batch, const std::vector<float> & parent_nll) {
-        for (size_t row = 0; row < batch.size(); ++row) {
-            const float * lp = r.top_lp.data() + row * topk;
-            nodes[batch[row]].top1 = r.top_ids[row * topk + (std::max_element(lp, lp + topk) - lp)];
-            if (!std::isfinite(parent_nll[row])) continue;
-            for (int j = 0; j < topk; ++j) {
-                const float lp = r.top_lp[row * topk + j];
-                if (!std::isfinite(lp)) continue;
-                heap_push({parent_nll[row] - lp, batch[row], r.top_ids[row * topk + j]});
-            }
+    int add_node(int32_t token, int parent, float nll) {
+        dnode_t nd{token, parent, nll, nodes[parent].pos + 1};
+        for (int j = 0; j < mtp_k; ++j) {
+            if (nodes[parent].mtp_tok[j] == token) { nd.guess = nodes[parent].mtp_guess[j]; nd.mtp_cell = mtp_cell(nodes[parent].kv, j); }
         }
+        nodes.push_back(nd);
+        const int id = (int) nodes.size() - 1;
+        tree_nodes.push_back(id);
+        if ((int) tree_nodes.size() >= budget) {
+            std::vector<float> nl;
+            for (int i : tree_nodes) nl.push_back(nodes[i].nll);
+            std::nth_element(nl.begin(), nl.begin() + budget - 1, nl.end());
+            threshold = nl[budget - 1];
+        }
+        return id;
+    }
+
+    // one row's results: the node's top-1 (and MTP fields), and its children as candidates unless
+    // its state is gone (parent_nll infinite); `skip` is a child already made a node
+    void push_row(const result_t & r, int row, int node, float parent_nll, int32_t skip = -1) {
+        const float * lp = r.top_lp.data() + (size_t) row * topk;
+        const int32_t * ids = r.top_ids.data() + (size_t) row * topk;
+        nodes[node].top1 = ids[std::max_element(lp, lp + topk) - lp];
+        for (int j = 0; j < (int) r.mtp_tok.size() / (int) (r.top_lp.size() / topk); ++j) {
+            nodes[node].mtp_tok[j]   = r.mtp_tok[(size_t) row * mtp_k + j];
+            nodes[node].mtp_guess[j] = r.mtp_guess[(size_t) row * mtp_k + j];
+        }
+        if (!std::isfinite(parent_nll)) return;
+        for (int j = 0; j < topk; ++j) {
+            if (!std::isfinite(lp[j]) || ids[j] == skip) continue;
+            heap_push({parent_nll - lp[j], node, ids[j]});
+        }
+    }
+
+    void trim_heap() {
         if ((int) heap.size() > budget) {
             std::sort(heap.begin(), heap.end(), [](const cand_t & a, const cand_t & b) { return b > a; });
             heap.resize(budget);
             std::make_heap(heap.begin(), heap.end(), std::greater<>());
+        }
+    }
+
+    // the MTP cells the rows after node x see beyond the committed ones: the pair of every node on
+    // its path below the root that has one (its parent's MTP rows were given it)
+    std::vector<int> mtp_path(int x) const {
+        std::vector<int> v;
+        for (int y = x; y > root; y = nodes[y].parent) if (nodes[y].mtp_cell >= 0) v.push_back(nodes[y].mtp_cell);
+        return v;
+    }
+
+    // the MTP fields of a forward whose rows 0..n-1 are at KV cells kv0.. and follow nodes path_of[k]
+    // (-1: a dummy row, seeing only itself)
+    void mtp_fields(batch_t & b, int kv0, const std::vector<int> & path_of) const {
+        const int n = (int) path_of.size();
+        b.mtp_k = mtp_k;
+        b.mtp_prefix = prefix_len + root + 1;
+        b.mtp_cell.resize((size_t) n * mtp_k);
+        b.mtp_visible.assign((size_t) n * mtp_k, {});
+        for (int k = 0; k < n; ++k) {
+            const std::vector<int> v = path_of[k] >= 0 ? mtp_path(path_of[k]) : std::vector<int>();
+            for (int j = 0; j < mtp_k; ++j) {
+                const int cell = mtp_cell(kv0 + k, j);
+                b.mtp_cell[k * mtp_k + j] = cell;
+                b.mtp_visible[k * mtp_k + j] = v;
+                b.mtp_visible[k * mtp_k + j].push_back(cell);
+            }
+        }
+    }
+
+    // MTP cells at positions pos0.. for the pairs (h[i], tok[i]): the committed context
+    void mtp_commit(const std::vector<float> & h, const std::vector<int32_t> & tok, int pos0) {
+        const int E = net.hp.n_embd, N = (int) tok.size();
+        GGML_ASSERT((int) h.size() == N * E);
+        for (int i0 = 0; i0 < N; i0 += 512) {
+            const int n = std::min(512, N - i0);
+            ggml_context * c = arena_ctx(arena_commit, GRAPH_MAX);
+            ggml_cgraph * gf = ggml_new_graph_custom(c, GRAPH_MAX, false);
+            ggml_tensor * ht = ggml_new_tensor_2d(c, GGML_TYPE_F32, E, n);
+            ggml_tensor * tt = ggml_new_tensor_1d(c, GGML_TYPE_I32, n);
+            ggml_set_input(ht);
+            ggml_set_input(tt);
+            std::vector<int> pos(n);
+            std::vector<int32_t> cell(n);
+            std::vector<std::vector<int>> vis(n);
+            for (int i = 0; i < n; ++i) {
+                pos[i] = cell[i] = pos0 + i0 + i;
+                for (int j = 0; j <= i; ++j) vis[i].push_back(pos0 + i0 + j);
+            }
+            mtp_inputs_t mi = mtp_inputs(c, mem, pos, cell, pos0 + i0, vis);
+            mtp_block(c, gf, net, mem, ht, tt, mi.in, mi.sh);   // only its K/V writes are in the graph
+            if (!ggml_backend_sched_alloc_graph(net.sched, gf)) DIE("MTP commit: graph allocation failed");
+            ggml_backend_tensor_set(ht, h.data() + (size_t) i0 * E, 0, ggml_nbytes(ht));
+            ggml_backend_tensor_set(tt, tok.data() + i0, 0, ggml_nbytes(tt));
+            mtp_upload(mi);
+            if (ggml_backend_sched_graph_compute(net.sched, gf) != GGML_STATUS_SUCCESS) DIE("MTP commit failed");
+            ggml_backend_sched_reset(net.sched);
+            ggml_free(c);
         }
     }
 
@@ -1278,12 +1521,15 @@ struct drafter_t {
         nodes.clear();
         heap.clear();
         free_slots.clear();
+        tree_nodes.clear();
+        threshold = INFINITY;
         for (int s = mem.n_pool - 2; s >= 0; --s) free_slots.push_back(s);  // the last slot is scratch
         const int m = (int) chain.size();
         for (int i = 0; i < m; ++i) nodes.push_back({chain[i], i - 1, 0.0f, prefix + i});
-        const int root = m - 1;
+        root = m - 1;
         nodes[root].slot = free_slots.back();
         free_slots.pop_back();
+        if (mtp) mtp_commit(chain_h, chain, prefix);
 
         {
             std::vector<int> parent(m);
@@ -1294,28 +1540,26 @@ struct drafter_t {
             b.rows      = {root};
             b.topk      = topk;
             for (int i = 0; i < m; ++i) nodes[i].kv = prefix + i;
+            if (mtp) mtp_fields(b, nodes[root].kv, {root});
             result_t r = forward(net, mem, b, arena_chain, &tm);
-            push(r, {root}, {0.0f});
+            push_row(r, 0, root, 0.0f);
+            trim_heap();
         }
         int kv_len = prefix + m;
 
-        std::vector<int> tree_nodes;
-        float threshold = INFINITY;
         for (int level = 0; level < depth - 1; ++level) {
+            // `width` nodes, each with its guess's row when it has one (filling spare rows with more
+            // nodes instead was slower: they are low-reach siblings, like a wider level)
             std::vector<int> batch;
+            int rows = 0;
             while (!heap.empty() && (int) batch.size() < width) {
                 const cand_t cnd = heap_pop();
                 if (cnd.nll >= threshold) continue;
-                nodes.push_back({cnd.token, cnd.parent, cnd.nll, nodes[cnd.parent].pos + 1});
-                const int id = (int) nodes.size() - 1;
-                tree_nodes.push_back(id);
-                if ((int) tree_nodes.size() >= budget) {
-                    std::vector<float> nl;
-                    for (int i : tree_nodes) nl.push_back(nodes[i].nll);
-                    std::nth_element(nl.begin(), nl.begin() + budget - 1, nl.end());
-                    threshold = nl[budget - 1];
+                const int id = add_node(cnd.token, cnd.parent, cnd.nll);
+                if (!eos.count(cnd.token) && !nodes[cnd.parent].evicted) {
+                    batch.push_back(id);
+                    rows += 1 + (mtp && nodes[id].guess >= 0 && !eos.count(nodes[id].guess));
                 }
-                if (!eos.count(cnd.token) && !nodes[cnd.parent].evicted) batch.push_back(id);
             }
             if (batch.empty()) break;
             // the batch's summed reach probability is the number of tokens it is expected to add to
@@ -1325,7 +1569,7 @@ struct drafter_t {
             for (int i : batch) gain += exp(-nodes[i].nll);
             if (gain < min_gain) { n_early_stops++; break; }
             expand(batch, kv_len);
-            kv_len += (int) batch.size();
+            kv_len += rows_per_level();
             evict();
             if (heap.empty()) break;
         }
@@ -1352,10 +1596,10 @@ struct drafter_t {
         }
     }
 
-    // every level runs `width` rows, padded with dummies that read and write the scratch pool
-    // slot and their own KV cell: one graph shape for all levels, so CUDA graphs are reused
+    // every level runs rows_per_level() rows, padded with dummies that read and write the scratch
+    // pool slot and their own KV cell: one graph shape for all levels, so CUDA graphs are reused
     void expand(const std::vector<int> & batch, int kv_len) {
-        const int n = width;
+        const int n = rows_per_level();
         const int scratch = mem.n_pool - 1;
         batch_t b;
         b.to_pool   = true;
@@ -1366,30 +1610,58 @@ struct drafter_t {
         b.visible.resize(n);
         b.tree.assign(4 * n, -1);
         const int R = 3 * n;  // rows of the gathered parents' conv states
-        std::vector<float> parent_nll(batch.size());
-        for (int r = 0; r < (int) batch.size(); ++r) {
-            dnode_t & nd = nodes[batch[r]];
-            const int ps = nodes[nd.parent].slot;
-            GGML_ASSERT(ps >= 0);
-            nd.kv = kv_len + r;
-            b.tok.push_back(nd.token);
-            b.pos.push_back(nd.pos);
-            for (int j = batch[r]; j >= 0; j = nodes[j].parent) b.visible[r].push_back(nodes[j].kv);
-            b.src_slots.push_back(ps);
-            b.tree[4 * r + 0] = ps;
-            const int32_t w[4] = {3 * r, 3 * r + 1, 3 * r + 2, R + r};
-            b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
-            if (!eos.count(nd.token) && !free_slots.empty()) {
-                nd.slot = free_slots.back();
-                free_slots.pop_back();
-                b.tree[4 * r + 3] = nd.slot;
-                b.out_slots.push_back(nd.slot);
-                b.out_conv_idx.insert(b.out_conv_idx.end(), w + 1, w + 4);
+        struct item_t { int node, row, grow = -1; int32_t gtok = -1; int gslot = -1; };
+        std::vector<item_t> items;
+        int r = 0;
+        for (int id : batch) {
+            item_t it{id, r};
+            {
+                dnode_t & nd = nodes[id];
+                const int ps = nodes[nd.parent].slot;
+                GGML_ASSERT(ps >= 0);
+                nd.kv = kv_len + r;
+                b.tok.push_back(nd.token);
+                b.pos.push_back(nd.pos);
+                for (int j = id; j >= 0; j = nodes[j].parent) b.visible[r].push_back(nodes[j].kv);
+                b.src_slots.push_back(ps);
+                b.tree[4 * r + 0] = ps;
+                const int32_t w[4] = {3 * r, 3 * r + 1, 3 * r + 2, R + r};
+                b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
+                if (!eos.count(nd.token) && !free_slots.empty()) {
+                    nd.slot = free_slots.back();
+                    free_slots.pop_back();
+                    b.tree[4 * r + 3] = nd.slot;
+                    b.out_slots.push_back(nd.slot);
+                    b.out_conv_idx.insert(b.out_conv_idx.end(), w + 1, w + 4);
+                }
+                b.rows.push_back(r);
             }
-            b.rows.push_back(r);
-            parent_nll[r] = nd.slot >= 0 ? nd.nll : INFINITY;
+            ++r;
+            const dnode_t & nd = nodes[id];
+            const int later = (int) batch.size() - (int) items.size() - 1;   // popped nodes still to place
+            if (mtp && nd.guess >= 0 && nd.slot >= 0 && !eos.count(nd.guess) && !free_slots.empty() && r + 1 + later <= n) {
+                // the guessed child, continuing the state the row before leaves (tree[0..1] < 0)
+                it.grow  = r;
+                it.gtok  = nd.guess;
+                it.gslot = free_slots.back();
+                free_slots.pop_back();
+                b.tok.push_back(nd.guess);
+                b.pos.push_back(nd.pos + 1);
+                b.visible[r] = b.visible[r - 1];
+                b.visible[r].push_back(kv_len + r);
+                b.src_slots.push_back(scratch);
+                const int32_t w[4] = {3 * (r - 1) + 1, 3 * (r - 1) + 2, R + r - 1, R + r};
+                b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
+                b.tree[4 * r + 3] = it.gslot;
+                b.out_slots.push_back(it.gslot);
+                b.out_conv_idx.insert(b.out_conv_idx.end(), w + 1, w + 4);
+                b.rows.push_back(r);
+                ++r;
+                n_guess++;
+            }
+            items.push_back(it);
         }
-        for (int r = (int) batch.size(); r < n; ++r) {
+        for (; r < n; ++r) {
             b.tok.push_back(0);
             b.pos.push_back(0);
             b.visible[r] = {kv_len + r};
@@ -1403,8 +1675,48 @@ struct drafter_t {
             b.rows.push_back(r);
         }
         b.topk = topk;
+        if (mtp) {
+            // a guessed row's own pair (its parent's MTP row in this forward) is not known yet: it
+            // sees its parent's path
+            std::vector<int> path_of(n, -1);
+            for (const item_t & it : items) {
+                path_of[it.row] = it.node;
+                if (it.grow >= 0) path_of[it.grow] = it.node;
+            }
+            mtp_fields(b, kv_len, path_of);
+        }
         result_t res = forward(net, mem, b, arena_level, &tm);
-        push(res, batch, parent_nll);
+        n_level_fwd++;
+        for (const item_t & it : items) {
+            const int c = it.node;
+            const float parent_nll = nodes[c].slot >= 0 ? nodes[c].nll : INFINITY;
+            int32_t skip = -1;
+            n_level_nodes++;
+            if (it.grow >= 0) {
+                const float * lp = res.top_lp.data() + (size_t) it.row * topk;
+                const int32_t * ids = res.top_ids.data() + (size_t) it.row * topk;
+                int j = 0;
+                while (j < topk && ids[j] != it.gtok) ++j;
+                n_guess_top1 += nodes[c].top1 == it.gtok || ids[std::max_element(lp, lp + topk) - lp] == it.gtok;
+                if (j < topk && std::isfinite(lp[j]) && std::isfinite(parent_nll)) {
+                    const int g = add_node(it.gtok, c, nodes[c].nll - lp[j]);
+                    nodes[g].kv   = kv_len + it.grow;
+                    nodes[g].slot = it.gslot;
+                    push_row(res, it.grow, g, nodes[g].nll);
+                    skip = it.gtok;
+                    n_guess_hit++;
+                    n_level_nodes++;
+                } else {
+                    free_slots.push_back(it.gslot);
+                }
+            }
+            push_row(res, it.row, c, parent_nll, skip);
+            if (skip >= 0) {
+                const int g = (int) nodes.size() - 1;
+                for (int j = 0; j < mtp_k; ++j) if (nodes[c].mtp_tok[j] == skip) nodes[g].mtp_cell = mtp_cell(nodes[c].kv, j);
+            }
+        }
+        trim_heap();
         for (int i : batch) if (nodes[i].slot < 0) nodes[i].evicted = true;
     }
 
@@ -1420,14 +1732,14 @@ struct drafter_t {
         std::vector<cand_t> sorted = heap;
         std::sort(sorted.begin(), sorted.end(), [](const cand_t & a, const cand_t & b) { return b > a; });
         std::unordered_set<int> protect;
-        for (int i = 0; i < std::min<int>(width, (int) sorted.size()); ++i) protect.insert(sorted[i].parent);
+        for (int i = 0; i < std::min<int>(rows_per_level(), (int) sorted.size()); ++i) protect.insert(sorted[i].parent);
         std::vector<int> idle, worst;
         for (int i = 0; i < (int) nodes.size(); ++i) {
             if (nodes[i].slot < 0) continue;
             if (!best.count(i)) idle.push_back(i);
             else if (!protect.count(i)) worst.push_back(i);
         }
-        const int short_by = std::min(width, mem.n_pool - 1) - (int) free_slots.size() - (int) idle.size();
+        const int short_by = std::min(rows_per_level(), mem.n_pool - 1) - (int) free_slots.size() - (int) idle.size();
         std::stable_sort(worst.begin(), worst.end(), [&](int a, int b) { return best[a] > best[b]; });
         if (short_by > 0 && (int) worst.size() > short_by) worst.resize(short_by);
         if (short_by <= 0) worst.clear();
@@ -1519,6 +1831,8 @@ struct args_t {
     bool check_serial = false;      // compare with this engine's own token-by-token greedy decoding
     std::string kl_base;            // llama-perplexity --kl-divergence-base file: score the target against it
     int kl_chunks = 0;              // 0: all of the file's chunks
+    bool mtp = false;               // the draft's MTP block guesses grandchildren (drafter_t::mtp)
+    int mtp_k = 1;                  // MTP rows per expanded node (its most likely children)
     bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
 };
 
@@ -1553,6 +1867,8 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "--check-serial") a.check_serial = true;
         else if (s == "--kl-base")      a.kl_base = next();
         else if (s == "--kl-chunks")    a.kl_chunks = std::stoi(next());
+        else if (s == "--mtp")          a.mtp = true;
+        else if (s == "--mtp-k")        a.mtp_k = std::stoi(next());
         else if (s == "--draft-head-host") a.draft_head_host = true;
         else if (s == "--chat")         a.chat = true;
         else if (s == "--check-greedy") a.check = true;
@@ -1679,9 +1995,9 @@ int main(int argc, char ** argv) {
     size_t free_at_start = 0, total_vram = 0;
     ggml_backend_dev_memory(gpu_dev, &free_at_start, &total_vram);
 
-    auto make_net = [&](const std::string & path, bool stream, bool head_host, bool head_resident = false) {
+    auto make_net = [&](const std::string & path, bool stream, bool head_host, bool head_resident = false, bool load_mtp = false) {
         net_t net;
-        net.lm = load_model(path, stream, head_host, head_resident);
+        net.lm = load_model(path, stream, head_host, head_resident, load_mtp);
         net.hp = read_hparams(*net.lm);
         ggml_backend_t backends[2] = { gpu, cpu };
         net.sched = ggml_backend_sched_new(backends, nullptr, 2, GRAPH_MAX, false, true);
@@ -1693,8 +2009,16 @@ int main(int argc, char ** argv) {
     net_t draft;
     const bool self_draft = args.draft.empty();
     if (!self_draft) {
-        draft = make_net(args.draft, false, args.draft_head_host);
+        draft = make_net(args.draft, false, args.draft_head_host, false, args.mtp);
         if (!same_arch(target.hp, draft.hp)) DIE("draft and target architectures differ");
+    }
+    if (args.mtp) {
+        if (self_draft || !args.stream) DIE("--mtp needs -md and --stream");
+        const auto & ls = draft.m().layers;
+        if ((int) ls.size() <= draft.hp.n_layer || !ls[draft.hp.n_layer].nextn.eh_proj || !ls[draft.hp.n_layer].wq) {
+            DIE("--mtp: %s has no MTP block", args.draft.c_str());
+        }
+        draft.hp.recr.push_back(false);  // the MTP block is an attention layer
     }
     net_t & dnet = self_draft ? target : draft;
     if (args.residual) {
@@ -1735,6 +2059,10 @@ int main(int argc, char ** argv) {
     memory_t mem;
     const ggml_type pool_type = args.pool_type == "f32" ? GGML_TYPE_F32 : args.pool_type == "bf16" ? GGML_TYPE_BF16 : GGML_TYPE_F16;
     mem.init(target.hp, args.n_ctx, args.pool + 1, pool_type, ggml_backend_dev_buffer_type(gpu_dev));
+    if (args.mtp) {
+        if (args.mtp_k < 1 || args.mtp_k > 4) DIE("--mtp-k: 1 to 4");
+        mem.init_mtp(draft.hp, ggml_backend_dev_buffer_type(gpu_dev), mem.n_ctx + args.mtp_k * (args.depth * 2 * args.width + 2));
+    }
     fprintf(stderr, "cache: %.2f GiB (n_ctx %d, pool %d)\n", ggml_backend_buffer_get_size(mem.buf) / 1073741824.0, mem.n_ctx, mem.n_pool);
 
     const llama_vocab * vocab = llama_model_get_vocab(target.lm);
@@ -1784,9 +2112,21 @@ int main(int argc, char ** argv) {
     drafter_t drf{dnet, mem, args.budget, args.depth, args.width, args.topk, {}, {}, {}, {}};
     for (int t = 0; t < llama_vocab_n_tokens(vocab); ++t) if (llama_vocab_is_eog(vocab, t)) drf.eos.insert(t);
     drf.min_gain = args.min_gain;
+    drf.mtp = args.mtp;
+    drf.mtp_k = args.mtp_k;
+    const int E = target.hp.n_embd;
 
     const double t0 = now_s();
-    int32_t first = tgt.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk);
+    std::vector<float> prompt_h;
+    int32_t first = tgt.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk, args.mtp ? &prompt_h : nullptr);
+    if (args.mtp) {
+        // MTP context: (h_{q-1}, t_q) at every prompt position (h_{-1} = 0), then the first
+        // generated token pairs with the last prompt position
+        std::vector<float> h((size_t) prompt.size() * E, 0.0f);
+        std::copy(prompt_h.begin(), prompt_h.end() - E, h.begin() + E);
+        drf.mtp_commit(h, std::vector<int32_t>(prompt.begin(), prompt.end()), 0);
+        drf.chain_h.assign(prompt_h.end() - E, prompt_h.end());
+    }
     const double t_prefill = now_s() - t0;
 
     int prefix_len = (int) prompt.size();
@@ -1799,7 +2139,7 @@ int main(int argc, char ** argv) {
     if (args.verbose) fprintf(stderr, "%s", piece(vocab, first).c_str());
     const double t1 = now_s();
     while ((int) out.size() < args.n_gen && !drf.eos.count(out.back())) {
-        if (prefix_len + (int) chain.size() + std::max(args.budget, (args.depth - 1) * args.width) + 1 > mem.n_ctx) {
+        if (prefix_len + (int) chain.size() + std::max(args.budget, (args.depth - 1) * drf.rows_per_level()) + 2 > mem.n_ctx) {
             fprintf(stderr, "\ncontext full\n");
             break;
         }
@@ -1809,7 +2149,8 @@ int main(int argc, char ** argv) {
         std::vector<int32_t> top1;
         drf.build(prefix_len, chain, tree_tok, tree_par, top1);
         const double b = now_s();
-        std::vector<int32_t> greedy = tgt.verify(tree_tok, tree_par, prefix_len, (int) chain.size());
+        std::vector<float> vh;
+        std::vector<int32_t> greedy = tgt.verify(tree_tok, tree_par, prefix_len, (int) chain.size(), args.mtp ? &vh : nullptr);
         const double c = now_s();
         const size_t chain_len = chain.size();
         std::vector<int> path;
@@ -1840,6 +2181,15 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < chain.size(); ++i) {
             if (drf.eos.count(chain[i])) { chain.resize(i + 1); break; }
         }
+        if (args.mtp) {
+            // the new chain's token i pairs with the hidden state at the position before it: the
+            // old root's for the first, then the accepted path's
+            drf.chain_h.clear();
+            for (size_t i = 0; i < chain.size(); ++i) {
+                const int node = i == 0 ? (int) chain_len - 1 : path[i - 1];
+                drf.chain_h.insert(drf.chain_h.end(), vh.begin() + (size_t) node * E, vh.begin() + (size_t) (node + 1) * E);
+            }
+        }
         for (int32_t t : chain) {
             out.push_back(t);
             if (args.verbose) fprintf(stderr, "%s", piece(vocab, t).c_str());
@@ -1865,6 +2215,11 @@ int main(int argc, char ** argv) {
             out.size(), t_gen, out.size() / t_gen, steps, steps ? (double) (out.size() - 1) / steps : 0.0,
             steps ? (double) accepted_total / steps : 0.0);
     fprintf(stderr, "drafting stopped early (expected gain < %.2f) at %ld of %d steps\n", args.min_gain, drf.n_early_stops, steps);
+    if (args.mtp) {
+        fprintf(stderr, "mtp: %ld guesses run, %ld its parent's top-1, %ld in its top-%d; %.2f nodes expanded per level forward (%ld forwards)\n",
+                drf.n_guess, drf.n_guess_top1, drf.n_guess_hit, args.topk,
+                drf.n_level_fwd ? (double) drf.n_level_nodes / drf.n_level_fwd : 0.0, drf.n_level_fwd);
+    }
     fprintf(stderr, "the draft's own path and bonus were exactly right at %ld of %d steps (its path averaged %.1f tokens)\n",
             n_spec_hit, steps, steps ? spec_len / steps : 0.0);
     fprintf(stderr, "the target accepted the draft's whole top-1 path at %ld of %d steps (it ended at an unexpanded leaf at %ld)\n",
