@@ -34,6 +34,7 @@
 #include <limits>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -202,6 +203,11 @@ struct net_t {
 
     const llama_model & m() const { return *lm; }
 
+    // --residual: this net's streamed matrices hold W - W_base (llama-residual), so each product
+    // adds the base net's own (the draft's weights, already in VRAM)
+    const net_t * base = nullptr;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> base_w;
+
     ggml_tensor * delta(ggml_context * ctx, ggml_tensor * y, const lora_t::ab_t & w, ggml_tensor * ax) const {
         return ggml_add(ctx, y, ggml_mul_mat(ctx, w.b, ax));
     }
@@ -209,6 +215,10 @@ struct net_t {
     // w x (+ the LoRA delta of w); `wc` is the tensor actually multiplied, w or its staged copy
     ggml_tensor * mm(ggml_context * ctx, ggml_tensor * w, ggml_tensor * wc, ggml_tensor * x) const {
         ggml_tensor * y = ggml_mul_mat(ctx, wc, x);
+        if (base) {
+            auto bt = base_w.find(w);
+            if (bt != base_w.end()) y = ggml_add(ctx, y, base->mm(ctx, bt->second, bt->second, x));
+        }
         if (lora) {
             auto it = lora->ab.find(w->name);
             if (it != lora->ab.end()) y = delta(ctx, y, it->second, ggml_mul_mat(ctx, it->second.a, x));
@@ -263,6 +273,12 @@ struct net_t {
         for (size_t i = 0; i < ws.size(); ++i) {
             ys.push_back(F ? ggml_view_2d(ctx, F, ws[i]->ne[1], n, F->nb[1], off * sizeof(float)) : ggml_mul_mat(ctx, wcs[i], x));
             off += ws[i]->ne[1];
+        }
+        if (base && base_w.count(ws[0])) {
+            std::vector<ggml_tensor *> bws;
+            for (ggml_tensor * w : ws) bws.push_back(base_w.at(w));
+            std::vector<ggml_tensor *> bys = base->mm_shared(ctx, bws, bws, x);
+            for (size_t i = 0; i < ws.size(); ++i) ys[i] = ggml_add(ctx, ys[i], bys[i]);
         }
         if (!lora) return ys;
 
@@ -805,6 +821,14 @@ struct streamer_t {
     ggml_gallocr_t galloc = nullptr;
     std::vector<uint8_t> arena;
     timing_t tm;
+    // --check-serial: also the top-2 logit gap of the last forward's first row
+    bool want_gap = false;
+    float gap = 0;
+    std::vector<float> logits0;
+    // --kl-base: every output row's full logits (set n_full before init)
+    int n_full = 0;
+    ggml_tensor * lgall = nullptr;
+    ggml_tensor * lg0 = nullptr;  // row 0's logits, all chunks
 
     // n_resident layers (n_resident < 0: as many as fit in `budget` bytes, less what the streamer
     // allocates for itself) are copied into VRAM once and never streamed
@@ -898,7 +922,7 @@ struct streamer_t {
             units.push_back({{(const char *) M.output->data + r0 * row_bytes, d, (size_t) rn * row_bytes}});
         }
 
-        ggml_init_params pp = { ggml_tensor_overhead() * 16, nullptr, true };
+        ggml_init_params pp = { ggml_tensor_overhead() * 20, nullptr, true };
         pctx = ggml_init(pp);
         x[0]         = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max);
         x[1]         = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max);
@@ -912,6 +936,8 @@ struct streamer_t {
         rows         = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_max);
         am           = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, (int64_t) n_chunks * n_max);
         val          = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) n_chunks * n_max);
+        lg0          = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, head_row0.back() + head.back()->ne[1]);
+        if (n_full > 0) lgall = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (head_row0.back() + head.back()->ne[1]) * n_full);
         pbuf = ggml_backend_alloc_ctx_tensors_from_buft(pctx, buft);
         if (!pbuf) DIE("cannot allocate the streamer's buffers");
         galloc = ggml_gallocr_new(buft);
@@ -995,6 +1021,16 @@ struct streamer_t {
                 ggml_tensor * mx = ggml_get_rows(c, ggml_reshape_3d(c, lg, 1, w->ne[1], nr), ggml_reshape_2d(c, a, 1, nr));
                 ggml_build_forward_expand(gf, ggml_cpy(c, a, ggml_view_1d(c, am, nr, (size_t) j * n_max * sizeof(int32_t))));
                 ggml_build_forward_expand(gf, ggml_cpy(c, ggml_reshape_1d(c, mx, nr), ggml_view_1d(c, val, nr, (size_t) j * n_max * sizeof(float))));
+                if (lgall) {
+                    GGML_ASSERT(nr <= n_full);
+                    const size_t V = ggml_nelements(lg0);
+                    ggml_build_forward_expand(gf, ggml_cpy(c, lg, ggml_view_2d(c, lgall, lg->ne[0], nr, V * sizeof(float),
+                                                                               (size_t) head_row0[j] * sizeof(float))));
+                }
+                if (want_gap) {
+                    ggml_build_forward_expand(gf, ggml_cpy(c, ggml_view_1d(c, lg, lg->ne[0], 0),
+                                                           ggml_view_1d(c, lg0, lg->ne[0], (size_t) head_row0[j] * sizeof(float))));
+                }
             }
             if (!ggml_gallocr_alloc_graph(galloc, gf)) DIE("streamer: graph allocation failed");
             if (s >= 0) ggml_backend_event_wait(compute, ev_copied[s]);
@@ -1016,6 +1052,13 @@ struct streamer_t {
         std::vector<float>   v((size_t) n_chunks * n_max);
         ggml_backend_tensor_get(am, a.data(), 0, a.size() * sizeof(int32_t));
         ggml_backend_tensor_get(val, v.data(), 0, v.size() * sizeof(float));
+        if (want_gap) {
+            logits0.resize(ggml_nelements(lg0));
+            ggml_backend_tensor_get(lg0, logits0.data(), 0, logits0.size() * sizeof(float));
+            std::vector<float> l = logits0;
+            std::partial_sort(l.begin(), l.begin() + 2, l.end(), std::greater<float>());
+            gap = l[0] - l[1];
+        }
         std::vector<int32_t> out(nr);
         for (int r = 0; r < nr; ++r) {
             int best = 0;
@@ -1472,6 +1515,10 @@ struct args_t {
     int resident = 0;              // --stream: target layers kept in VRAM (-1: as many as fit)
     int resident_margin = 192;     // MiB --resident auto leaves for compute buffers and CUDA graphs
     bool resident_head = false;    // --stream: target lm_head kept in VRAM
+    bool residual = false;          // -m holds the streamed matrices as residuals over -md
+    bool check_serial = false;      // compare with this engine's own token-by-token greedy decoding
+    std::string kl_base;            // llama-perplexity --kl-divergence-base file: score the target against it
+    int kl_chunks = 0;              // 0: all of the file's chunks
     bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
 };
 
@@ -1502,6 +1549,10 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "--min-gain")     a.min_gain = std::stod(next());
         else if (s == "-c")             a.n_ctx = std::stoi(next());
         else if (s == "--stream")       a.stream = true;
+        else if (s == "--residual")     a.residual = true;
+        else if (s == "--check-serial") a.check_serial = true;
+        else if (s == "--kl-base")      a.kl_base = next();
+        else if (s == "--kl-chunks")    a.kl_chunks = std::stoi(next());
         else if (s == "--draft-head-host") a.draft_head_host = true;
         else if (s == "--chat")         a.chat = true;
         else if (s == "--check-greedy") a.check = true;
@@ -1517,6 +1568,97 @@ static args_t parse(int argc, char ** argv) {
         a.prompt = ss.str();
     }
     return a;
+}
+
+// llama-perplexity --kl-divergence on this engine's streamed target: same file, same chunks
+// (BOS first when the vocab adds one), same rows (n_ctx/2 .. n_ctx-2) and the same math, so a
+// target stock llama.cpp cannot run (--residual) is scored like one it can
+static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama_vocab * vocab, const std::string & path, int max_chunks) {
+    std::ifstream in(path, std::ios::binary);
+    char magic[8];
+    in.read(magic, 8);
+    if (!in || memcmp(magic, "_logits_", 8) != 0) DIE("%s is not a llama-perplexity logits file", path.c_str());
+    uint32_t n_ctx;
+    int n_vocab, n_chunk;
+    in.read((char *) &n_ctx, 4);
+    in.read((char *) &n_vocab, 4);
+    in.read((char *) &n_chunk, 4);
+    if (n_vocab != llama_vocab_n_tokens(vocab)) DIE("vocab %d in the file, %d in the model", n_vocab, llama_vocab_n_tokens(vocab));
+    const int V = (int) ggml_nelements(st.lg0);
+    if (V < n_vocab) DIE("lm_head has %d rows for %d tokens", V, n_vocab);
+    std::vector<int32_t> tokens((size_t) n_ctx * n_chunk);
+    in.read((char *) tokens.data(), tokens.size() * sizeof(int32_t));
+    if (!in) DIE("cannot read the tokens of %s", path.c_str());
+    const int first = n_ctx / 2, nr = n_ctx - 1 - first, nv = 2 * ((n_vocab + 1) / 2) + 4;
+    if (nr > st.n_full) DIE("n_ctx %u needs %d full-logit rows, the streamer has %d", n_ctx, nr, st.n_full);
+    if ((int) n_ctx > mem.n_ctx) DIE("n_ctx %u in the file, -c %d", n_ctx, mem.n_ctx);
+    if (max_chunks > 0) n_chunk = std::min(n_chunk, max_chunks);
+
+    struct acc_t { double nll = 0, nll2 = 0, nllb = 0, nllb2 = 0, nn = 0, kld = 0, kld2 = 0, pd2 = 0, pd4 = 0; long same = 0, n = 0; } tot;
+    std::vector<uint16_t> base((size_t) nr * nv);
+    std::vector<float> lg((size_t) nr * V);
+    const int n_thr = std::max(1u, std::thread::hardware_concurrency());
+    const double t0 = now_s();
+    for (int ci = 0; ci < n_chunk; ++ci) {
+        in.read((char *) base.data(), base.size() * sizeof(uint16_t));
+        if (!in) DIE("cannot read chunk %d's log-probs", ci);
+        std::vector<int32_t> tok(tokens.begin() + (size_t) ci * n_ctx, tokens.begin() + (size_t) (ci + 1) * n_ctx);
+        if (llama_vocab_get_add_bos(vocab)) tok[0] = llama_vocab_bos(vocab);
+        std::vector<int> parent(n_ctx);
+        for (int i = 0; i < (int) n_ctx; ++i) parent[i] = i - 1;
+        mem.clear_committed();
+        batch_t b = tree_batch(tok, parent, 0, n_ctx - 1);
+        b.rows.clear();
+        for (int r = first; r < (int) n_ctx - 1; ++r) b.rows.push_back(r);
+        tgt.run(b);
+        ggml_backend_tensor_get(st.lgall, lg.data(), 0, lg.size() * sizeof(float));
+
+        std::vector<acc_t> part(n_thr);
+        std::vector<std::thread> th;
+        for (int t = 0; t < n_thr; ++t) th.emplace_back([&, t] {
+            acc_t & a = part[t];
+            for (int r = t; r < nr; r += n_thr) {
+                const float * l = lg.data() + (size_t) r * V;
+                const int target_tok = tokens[(size_t) ci * n_ctx + first + r + 1];
+                float mx = l[0]; int imax = 0;
+                for (int i = 1; i < n_vocab; ++i) if (l[i] > mx) { mx = l[i]; imax = i; }
+                double se = 0;
+                for (int i = 0; i < n_vocab; ++i) se += expf(l[i] - mx);
+                const float lse = log(se);
+                const uint16_t * bp = base.data() + (size_t) r * nv;
+                const float scale = ((const float *) bp)[0], minlp = ((const float *) bp)[1];
+                bp += 4;
+                const float nll = mx + lse - l[target_tok];
+                const float nllb = -(scale * bp[target_tok] + minlp);
+                a.nll += nll; a.nll2 += nll * nll; a.nllb += nllb; a.nllb2 += nllb * nllb; a.nn += nll * nllb;
+                const float mlse = mx + lse;
+                double kl = 0; int imaxb = -1; float pbmax = 0;
+                for (int i = 0; i < n_vocab; ++i) {
+                    const float lpb = scale * bp[i] + minlp;
+                    if (i == 0 || lpb > pbmax) { pbmax = lpb; imaxb = i; }
+                    if (lpb > -16.f) kl += expf(lpb) * (lpb - l[i] + mlse);
+                }
+                a.kld += kl; a.kld2 += kl * kl;
+                const double pd = expf(-nll) - expf(-nllb);
+                a.pd2 += pd * pd; a.pd4 += pd * pd * pd * pd;
+                a.same += imax == imaxb; a.n++;
+            }
+        });
+        for (auto & t : th) t.join();
+        for (const auto & a : part) {
+            tot.nll += a.nll; tot.nll2 += a.nll2; tot.nllb += a.nllb; tot.nllb2 += a.nllb2; tot.nn += a.nn;
+            tot.kld += a.kld; tot.kld2 += a.kld2; tot.pd2 += a.pd2; tot.pd4 += a.pd4; tot.same += a.same; tot.n += a.n;
+        }
+        const double n = tot.n;
+        auto unc = [n](double s, double s2) { const double m = s / n, v = s2 / n - m * m; return v > 0 && n > 10 ? sqrt(v / (n - 1)) : 0.0; };
+        const double lp = tot.nll / n, lpb = tot.nllb / n;
+        const double cov = (tot.nn / n - lp * lpb) / (n - 1);
+        const double rat_unc = sqrt(pow(unc(tot.nll, tot.nll2), 2) + pow(unc(tot.nllb, tot.nllb2), 2) - 2 * cov);
+        const double top = tot.same / n;
+        fprintf(stderr, "%4d  PPL %.4f (base %.4f)  ln ratio %.5f ± %.5f  KLD %.5f ± %.5f  Δp RMS %.3f%%  same top %.3f ± %.3f%%  (%.1f s/chunk)\n",
+                ci + 1, exp(lp), exp(lpb), lp - lpb, rat_unc, tot.kld / n, unc(tot.kld, tot.kld2),
+                100 * sqrt(tot.pd2 / n), 100 * top, 100 * sqrt(top * (1 - top) / (n - 1)), (now_s() - t0) / (ci + 1));
+    }
 }
 
 int main(int argc, char ** argv) {
@@ -1555,6 +1697,20 @@ int main(int argc, char ** argv) {
         if (!same_arch(target.hp, draft.hp)) DIE("draft and target architectures differ");
     }
     net_t & dnet = self_draft ? target : draft;
+    if (args.residual) {
+        if (self_draft || !args.lora.empty()) DIE("--residual needs -md (the residual's base) and no --lora");
+        std::unordered_map<std::string, ggml_tensor *> by_name;
+        for (const auto & [name, t] : draft.m().tensors_by_name) by_name[name] = t;
+        const std::regex mats(std::string("^blk\\.[0-9]+\\.") + STREAMED_MATS + "$");
+        for (const auto & [name, t] : target.m().tensors_by_name) {
+            if (!std::regex_match(name, mats)) continue;
+            auto it = by_name.find(name);
+            if (it == by_name.end() || !ggml_are_same_shape(it->second, t)) DIE("--residual: %s has no draft counterpart", name.c_str());
+            target.base_w[t] = it->second;
+        }
+        target.base = &draft;
+        fprintf(stderr, "residual: %zu target matrices add the draft's\n", target.base_w.size());
+    }
     // only the draft: a streamed target multiplies staged copies, which are never adjacent, and a
     // resident one keeps the per-linear products of stock llama.cpp it is checked against
     if (!args.no_fuse) {
@@ -1616,8 +1772,14 @@ int main(int argc, char ** argv) {
                     "%.0f MiB for the streamer\n", free_at_start / 1048576.0, used / 1048576.0, margin / 1048576.0,
                     budget / 1048576.0);
         }
+        if (!args.kl_base.empty()) streamer->n_full = 512;
         streamer->init(gpu_dev, args.slots, std::max(args.chunk, args.budget + args.depth + 2), args.resident, budget);
         tgt.streamer = streamer.get();
+    }
+    if (!args.kl_base.empty()) {
+        if (!streamer) DIE("--kl-base needs --stream");
+        kl_eval(tgt, *streamer, mem, vocab, args.kl_base, args.kl_chunks);
+        return 0;
     }
     drafter_t drf{dnet, mem, args.budget, args.depth, args.width, args.topk, {}, {}, {}, {}};
     for (int t = 0; t < llama_vocab_n_tokens(vocab); ++t) if (llama_vocab_is_eog(vocab, t)) drf.eos.insert(t);
@@ -1632,7 +1794,7 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> out = {first};
     int steps = 0;
     double t_draft = 0, t_target = 0;
-    long accepted_total = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0;
+    long accepted_total = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0, n_path_hit = 0, n_leaf = 0;
     double spec_len = 0;
     if (args.verbose) fprintf(stderr, "%s", piece(vocab, first).c_str());
     const double t1 = now_s();
@@ -1667,6 +1829,8 @@ int main(int argc, char ** argv) {
             const int32_t sbonus = top1[cur];
             accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
             n_spec_hit += spath == path && sbonus == bonus;
+            n_path_hit += spath == path;
+            n_leaf += top1[cur] < 0;
             spec_len += (double) spath.size();
         }
         prefix_len += (int) chain.size();
@@ -1703,6 +1867,8 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "drafting stopped early (expected gain < %.2f) at %ld of %d steps\n", args.min_gain, drf.n_early_stops, steps);
     fprintf(stderr, "the draft's own path and bonus were exactly right at %ld of %d steps (its path averaged %.1f tokens)\n",
             n_spec_hit, steps, steps ? spec_len / steps : 0.0);
+    fprintf(stderr, "the target accepted the draft's whole top-1 path at %ld of %d steps (it ended at an unexpanded leaf at %ld)\n",
+            n_path_hit, steps, n_leaf);
     fprintf(stderr, "draft top-1 = target greedy at %ld of %ld expanded nodes (%.3f)\n", n_agree, n_expanded,
             n_expanded ? (double) n_agree / n_expanded : 0.0);
     fprintf(stderr, "per step: draft %.0f ms (%d forwards: build %.1f, alloc %.1f, compute %.1f ms each), target %.0f ms\n",
@@ -1710,6 +1876,43 @@ int main(int argc, char ** argv) {
             drf.tm.calls ? drf.tm.alloc / drf.tm.calls * 1e3 : 0.0, drf.tm.calls ? drf.tm.compute / drf.tm.calls * 1e3 : 0.0,
             steps ? t_target / steps * 1e3 : 0.0);
 
+    if (args.check_serial && !streamer) DIE("--check-serial needs --stream");
+    if (args.check_serial) {
+        // the same target, one token per forward: what tree verification must reproduce (the
+        // check for a target stock llama.cpp cannot run, such as --residual)
+        mem.clear_committed();
+        streamer->want_gap = true;
+        std::vector<float> sgap;
+        std::vector<int32_t> ser = {tgt.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk)};
+        sgap.push_back(streamer->gap);
+        std::vector<std::vector<float>> slog = {streamer->logits0};
+        while (ser.size() < out.size()) {
+            ser.push_back(tgt.prefill({ser.back()}, (int) (prompt.size() + ser.size() - 1), args.chunk));
+            sgap.push_back(streamer->gap);
+            slog.push_back(streamer->logits0);
+        }
+        size_t same = 0;
+        while (same < out.size() && ser[same] == out[same]) ++same;
+        fprintf(stderr, "serial check: %zu of %zu tokens match this target's token-by-token greedy decoding\n", same, out.size());
+        if (same < out.size()) fprintf(stderr, "  specexec: '%s' | serial: '%s' (serial's top-2 logit gap there: %.4f)\n", piece(vocab, out[same]).c_str(), piece(vocab, ser[same]).c_str(), sgap[same]);
+        if (same < out.size()) {
+            // the same position as one row of a batched forward over prompt + the agreed tokens:
+            // how far batching alone moves the logits
+            mem.clear_committed();
+            std::vector<int32_t> all(prompt.begin(), prompt.end());
+            all.insert(all.end(), ser.begin(), ser.begin() + same);
+            tgt.prefill(all, 0, (int) all.size());
+            const std::vector<float> & b = streamer->logits0, & a = slog[same];
+            double mx = 0, ss = 0, sa = 0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const double d = b[i] - a[i];
+                mx = std::max(mx, std::fabs(d)); ss += d * d; sa += (double) a[i] * a[i];
+            }
+            fprintf(stderr, "  batched (%zu rows) vs serial logits there: max |diff| %.4f, rms diff %.4f (rms logit %.3f); "
+                    "margin specexec-serial token: serial %.4f, batched %.4f\n", all.size(), mx, std::sqrt(ss / a.size()),
+                    std::sqrt(sa / a.size()), a[out[same]] - a[ser[same]], b[out[same]] - b[ser[same]]);
+        }
+    }
     if (args.check) {
         std::vector<float> gap;
         // with a self-draft the LoRA is part of the model being checked
