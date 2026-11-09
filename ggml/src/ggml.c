@@ -6450,7 +6450,7 @@ static struct ggml_tensor * ggml_gated_delta_net_tree_impl(
 
     GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
     GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32);
-    GGML_ASSERT(state->type == GGML_TYPE_F32 || (pool && (state->type == GGML_TYPE_F16 || state->type == GGML_TYPE_BF16)));
+    GGML_ASSERT(state->type == GGML_TYPE_F32 || (pool && (state->type == GGML_TYPE_F16 || state->type == GGML_TYPE_BF16 || state->type == GGML_TYPE_Q8_0)));
     GGML_ASSERT(tree->type == GGML_TYPE_I32);
 
     const int64_t S_v      = v->ne[0];
