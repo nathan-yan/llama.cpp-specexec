@@ -240,10 +240,20 @@ gated_delta_net_tree_cuda(const float * q,
         const int4 node = ((const int4 *) tree)[t];
 
         if (node.x >= 0) {
-            const T * src = states_in + node.x * state_in_stride + head_col;
+            if constexpr (std::is_same<T, block_q8_0>::value) {
+                // a column is S_v / QK8_0 whole blocks (head_col and the strides are multiples of S_v)
+                const block_q8_0 * src = states_in + (node.x * state_in_stride + head_col) / QK8_0;
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                s_shard[r] = gdn_load(src[r * lanes_per_col + lane_in_col]);
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * lanes_per_col + lane_in_col;
+                    s_shard[r] = __half2float(src[i / QK8_0].d) * src[i / QK8_0].qs[i % QK8_0];
+                }
+            } else {
+                const T * src = states_in + node.x * state_in_stride + head_col;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[r] = gdn_load(src[r * lanes_per_col + lane_in_col]);
+                }
             }
         } else if (node.y >= 0) {
             const float * src = stack + node.y * D + head_col;
@@ -319,10 +329,36 @@ gated_delta_net_tree_cuda(const float * q,
             }
         }
         if (node.w >= 0) {
-            T * o = states_out + node.w * out_stride + head_col;
+            if constexpr (std::is_same<T, block_q8_0>::value) {
+                // lane l holds rows r*lanes_per_col + l, so block b is rows r in [b*rpb, (b+1)*rpb) of
+                // every lane of the column; its scale is the max over those, reduced across the column's lanes
+                static_assert(QK8_0 % lanes_per_col == 0 && S_v % QK8_0 == 0, "q8_0 pool needs whole blocks per column");
+                constexpr int rpb = QK8_0 / lanes_per_col;
+                block_q8_0 * o = states_out + (node.w * out_stride + head_col) / QK8_0;
 #pragma unroll
-            for (int r = 0; r < rows_per_lane; r++) {
-                o[r * lanes_per_col + lane_in_col] = gdn_store<T>(s_shard[r]);
+                for (int b = 0; b < S_v / QK8_0; b++) {
+                    float amax = 0.0f;
+#pragma unroll
+                    for (int r = b * rpb; r < (b + 1) * rpb; r++) {
+                        amax = fmaxf(amax, fabsf(s_shard[r]));
+                    }
+                    amax = warp_reduce_max<lanes_per_col>(amax);
+                    const float d  = amax / 127.0f;
+                    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+#pragma unroll
+                    for (int r = b * rpb; r < (b + 1) * rpb; r++) {
+                        o[b].qs[(r * lanes_per_col + lane_in_col) % QK8_0] = (int8_t) roundf(s_shard[r] * id);
+                    }
+                    if (lane_in_col == 0) {
+                        o[b].d = __float2half(d);
+                    }
+                }
+            } else {
+                T * o = states_out + node.w * out_stride + head_col;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    o[r * lanes_per_col + lane_in_col] = gdn_store<T>(s_shard[r]);
+                }
             }
         }
     }
@@ -364,6 +400,9 @@ static void launch_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_te
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
+    // slot stride in elements (q8_0: blocks times QK8_0)
+    const int64_t state_stride = (int64_t) (src_state->nb[3] / ggml_type_size(src_state->type)) * ggml_blck_size(src_state->type);
+
 #define GDN_TREE_ARGS \
         (const float *) src_q->data, (const float *) dst->src[1]->data, (const float *) src_v->data, \
         (const float *) src_g->data, (const float *) src_beta->data, (const T *) src_state->data, \
@@ -371,11 +410,12 @@ static void launch_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_te
         (int64_t) (src_q->nb[1] / sizeof(float)), (int64_t) (src_q->nb[2] / sizeof(float)), \
         (int64_t) (src_v->nb[1] / sizeof(float)), (int64_t) (src_v->nb[2] / sizeof(float)), \
         (int64_t) (src_beta->nb[1] / sizeof(float)), (int64_t) (src_beta->nb[2] / sizeof(float)), \
-        (int64_t) (src_state->nb[3] / sizeof(T)), pool ? (int64_t) (src_state->nb[3] / sizeof(T)) : (int64_t) S_v * S_v * H, \
+        state_stride, pool ? state_stride : (int64_t) S_v * S_v * H, \
         init_fastdiv_values(src_q->ne[1]), 1.0f / sqrtf((float) S_v)
 
     switch (S_v) {
-        case 16:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<16,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
+        case 16:  if constexpr (!std::is_same<T, block_q8_0>::value) { ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<16, KDA, T>, launch_params, GDN_TREE_ARGS); break; }
+                  GGML_ABORT("q8_0 states need S_v >= 32");
         case 32:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<32,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
         case 64:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<64,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
         case 128: ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<128, KDA, T>, launch_params, GDN_TREE_ARGS); break;
@@ -550,6 +590,7 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
             case GGML_TYPE_F32:  kda ? launch_gated_delta_net_tree<true, float>(ctx, dst)       : launch_gated_delta_net_tree<false, float>(ctx, dst);       break;
             case GGML_TYPE_F16:  kda ? launch_gated_delta_net_tree<true, half>(ctx, dst)        : launch_gated_delta_net_tree<false, half>(ctx, dst);        break;
             case GGML_TYPE_BF16: kda ? launch_gated_delta_net_tree<true, nv_bfloat16>(ctx, dst) : launch_gated_delta_net_tree<false, nv_bfloat16>(ctx, dst); break;
+            case GGML_TYPE_Q8_0: kda ? launch_gated_delta_net_tree<true, block_q8_0>(ctx, dst)  : launch_gated_delta_net_tree<false, block_q8_0>(ctx, dst);  break;
             default: GGML_ABORT("unsupported state type");
         }
         return;
