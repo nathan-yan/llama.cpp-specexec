@@ -2681,7 +2681,7 @@ extern "C" {
             int64_t               n_out,
             int64_t               n_stack);
 
-    // pool form of ggml_gated_delta_net_tree: `pool` [S_v, S_v, H_v, n_pool] (F32, F16, BF16 or Q8_0) holds the
+    // pool form of ggml_gated_delta_net_tree: `pool` [S_v, S_v, H_v, n_pool] (F32, F16, BF16, Q8_0 or Q5_1) holds the
     // states, tree[0, t] (in_state) and tree[3, t] (out_slot) index its slots, and the states after
     // the tokens with out_slot >= 0 are written into it in place (no slot may be both read and written
     // by different tokens of one call). The output packs the attention scores, then n_stack scratch states.
