@@ -20,6 +20,16 @@
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
 #include "gguf.h"
+#include <nlohmann/json.hpp>
+
+#ifdef SPECEXEC_NVTX
+#include <nvtx3/nvToolsExt.h>
+#define NVTX_PUSH(s) nvtxRangePushA(s)
+#define NVTX_POP()   nvtxRangePop()
+#else
+#define NVTX_PUSH(s)
+#define NVTX_POP()
+#endif
 
 #include "llama-model.h"
 #include "llama-adapter.h"
@@ -30,6 +40,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <limits>
 #include <regex>
@@ -527,7 +538,10 @@ struct shape_t {
 static shape_t shape_of(const batch_t & b, const memory_t & mem) {
     shape_t sh;
     sh.n       = (int) b.tok.size();
-    sh.n_kv    = std::min(mem.n_ctx, (int) GGML_PAD(b.n_kv, 256));
+    // the whole cache, masked: a width that follows the context would change the graph's shapes
+    // every 256 cells, and each change costs the draft's forwards their CUDA graphs (a re-warm of
+    // ~2000 single launches); attention over the full cache is a fraction of a millisecond
+    sh.n_kv    = mem.n_ctx;
     sh.n_out   = (int) b.out_conv_idx.size() / 3;
     sh.n_src   = (int) b.src_slots.size();
     sh.n_stack = b.n_stack;
@@ -742,7 +756,7 @@ static mtp_inputs_t mtp_inputs(ggml_context * c, const memory_t & mem, const std
     for (int i = 0; i < n; ++i) hi = std::max(hi, cell[i] + 1);
     m.sh = {};
     m.sh.n = n;
-    m.sh.n_kv = std::min(mem.n_mtp, (int) GGML_PAD(hi, 256));
+    m.sh.n_kv = mem.n_mtp;   // fixed, as in shape_of
     GGML_ASSERT(hi <= mem.n_mtp);
     auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
     m.in.pos    = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
@@ -937,6 +951,8 @@ struct streamer_t {
     bool want_gap = false;
     float gap = 0;
     std::vector<float> logits0;
+    // --residual-head: the draft's lm_head (in VRAM), which the streamed lm_head is a residual over
+    ggml_tensor * head_base = nullptr;
     // --kl-base: every output row's full logits (set n_full before init)
     int n_full = 0;
     ggml_tensor * lgall = nullptr;
@@ -1135,6 +1151,12 @@ struct streamer_t {
                 ggml_tensor * w  = head[j];
                 ggml_tensor * xv = ggml_view_2d(c, xr, hp.n_embd, nr, hp.n_embd * sizeof(float), 0);
                 ggml_tensor * lg = ggml_mul_mat(c, w, xv);                                  // [rows_j, nr]
+                if (head_base) {
+                    // --residual-head: this chunk holds W - W_draft, so add the draft head's rows
+                    ggml_tensor * hb = ggml_view_2d(c, head_base, head_base->ne[0], w->ne[1], head_base->nb[1],
+                                                    (size_t) head_row0[j] * head_base->nb[1]);
+                    lg = ggml_add(c, lg, ggml_mul_mat(c, hb, xv));
+                }
                 ggml_tensor * a  = ggml_argmax(c, lg);                                      // [nr]
                 ggml_tensor * mx = ggml_get_rows(c, ggml_reshape_3d(c, lg, 1, w->ne[1], nr), ggml_reshape_2d(c, a, 1, nr));
                 ggml_build_forward_expand(gf, ggml_cpy(c, a, ggml_view_1d(c, am, nr, (size_t) j * n_max * sizeof(int32_t))));
@@ -1389,7 +1411,8 @@ struct drafter_t {
     long n_early_stops = 0;
     std::unordered_set<int32_t> eos;
     timing_t tm;
-    std::vector<uint8_t> arena_chain, arena_level, arena_commit;
+    std::map<int, std::vector<uint8_t>> arena_chain;   // per padded chain length
+    std::vector<uint8_t> arena_level, arena_commit;
 
     // --mtp: each expanded node's MTP row guesses the child of its top-1 child; when that child is
     // expanded, the guess runs right after it in the same forward (continuing its state), so one
@@ -1529,19 +1552,31 @@ struct drafter_t {
         root = m - 1;
         nodes[root].slot = free_slots.back();
         free_slots.pop_back();
+        NVTX_PUSH("mtp_commit");
         if (mtp) mtp_commit(chain_h, chain, prefix);
+        NVTX_POP();
 
         {
-            std::vector<int> parent(m);
-            for (int i = 0; i < m; ++i) parent[i] = i - 1;
-            batch_t b = tree_batch(chain, parent, prefix, root);
+            // padded with dummy tokens after the root to 8, 16, 32, ... rows, each size in its own
+            // arena: the chain's length changes every step, and a fixed shape keeps the forward's
+            // CUDA graph instead of launching ~2000 kernels one by one. The dummies only extend the
+            // chain past the root (whose state is the one kept), into KV cells the levels overwrite
+            int npad = 8;
+            while (npad < m) npad *= 2;
+            std::vector<int32_t> ctok(chain.begin(), chain.end());
+            ctok.resize(npad, 0);
+            std::vector<int> parent(npad);
+            for (int i = 0; i < npad; ++i) parent[i] = i - 1;
+            batch_t b = tree_batch(ctok, parent, prefix, root);
             b.to_pool   = true;
             b.out_slots = {nodes[root].slot};
             b.rows      = {root};
             b.topk      = topk;
             for (int i = 0; i < m; ++i) nodes[i].kv = prefix + i;
             if (mtp) mtp_fields(b, nodes[root].kv, {root});
-            result_t r = forward(net, mem, b, arena_chain, &tm);
+            NVTX_PUSH("chain");
+            result_t r = forward(net, mem, b, arena_chain[npad], &tm);
+            NVTX_POP();
             push_row(r, 0, root, 0.0f);
             trim_heap();
         }
@@ -1685,7 +1720,9 @@ struct drafter_t {
             }
             mtp_fields(b, kv_len, path_of);
         }
+        NVTX_PUSH("level");
         result_t res = forward(net, mem, b, arena_level, &tm);
+        NVTX_POP();
         n_level_fwd++;
         for (const item_t & it : items) {
             const int c = it.node;
@@ -1767,6 +1804,15 @@ static void accepted_path(const std::vector<int32_t> & tokens, const std::vector
     bonus = greedy[cur];
 }
 
+// the Qwen3.8 template's default rendering (reasoning_effort xhigh); the draft's LoRA is healed on
+// prompts rendered this way
+static std::string chat_text(const std::string & user) {
+    return "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, "
+           "validate key assumptions, consider plausible alternatives, and prioritize correctness, "
+           "consistency, and clarity in the final answer.<|im_end|>\n"
+           "<|im_start|>user\n" + user + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+}
+
 static std::string piece(const llama_vocab * vocab, llama_token t) {
     char buf[256];
     const int n = llama_token_to_piece(vocab, t, buf, sizeof(buf), 0, true);
@@ -1828,9 +1874,11 @@ struct args_t {
     int resident_margin = 192;     // MiB --resident auto leaves for compute buffers and CUDA graphs
     bool resident_head = false;    // --stream: target lm_head kept in VRAM
     bool residual = false;          // -m holds the streamed matrices as residuals over -md
+    bool residual_head = false;     // and its lm_head too (llama-residual --head)
     bool check_serial = false;      // compare with this engine's own token-by-token greedy decoding
     std::string kl_base;            // llama-perplexity --kl-divergence-base file: score the target against it
     int kl_chunks = 0;              // 0: all of the file's chunks
+    std::string bench;              // JSONL of {"name", "prompt", "chat"}: generate each, print totals
     bool mtp = false;               // the draft's MTP block guesses grandchildren (drafter_t::mtp)
     int mtp_k = 1;                  // MTP rows per expanded node (its most likely children)
     bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
@@ -1864,9 +1912,11 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "-c")             a.n_ctx = std::stoi(next());
         else if (s == "--stream")       a.stream = true;
         else if (s == "--residual")     a.residual = true;
+        else if (s == "--residual-head") a.residual_head = true;
         else if (s == "--check-serial") a.check_serial = true;
         else if (s == "--kl-base")      a.kl_base = next();
         else if (s == "--kl-chunks")    a.kl_chunks = std::stoi(next());
+        else if (s == "--bench")        a.bench = next();
         else if (s == "--mtp")          a.mtp = true;
         else if (s == "--mtp-k")        a.mtp_k = std::stoi(next());
         else if (s == "--draft-head-host") a.draft_head_host = true;
@@ -2033,8 +2083,16 @@ int main(int argc, char ** argv) {
             target.base_w[t] = it->second;
         }
         target.base = &draft;
+        if (args.residual_head) {
+            if (!ggml_are_same_shape(target.m().output, draft.m().output) || !draft.m().output->buffer ||
+                ggml_backend_buffer_is_host(draft.m().output->buffer)) {
+                DIE("--residual-head needs the draft's lm_head in VRAM with the target's shape");
+            }
+            target.base_w[target.m().output] = draft.m().output;
+        }
         fprintf(stderr, "residual: %zu target matrices add the draft's\n", target.base_w.size());
     }
+    if (args.residual_head && !args.residual) DIE("--residual-head needs --residual");
     // only the draft: a streamed target multiplies staged copies, which are never adjacent, and a
     // resident one keeps the per-linear products of stock llama.cpp it is checked against
     if (!args.no_fuse) {
@@ -2066,15 +2124,8 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "cache: %.2f GiB (n_ctx %d, pool %d)\n", ggml_backend_buffer_get_size(mem.buf) / 1073741824.0, mem.n_ctx, mem.n_pool);
 
     const llama_vocab * vocab = llama_model_get_vocab(target.lm);
-    std::string text = args.prompt;
-    // the Qwen3.8 template's default rendering (reasoning_effort xhigh); the
-    // draft's LoRA is healed on prompts rendered this way
-    if (args.chat) text = "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully through the task, "
-                          "validate key assumptions, consider plausible alternatives, and prioritize correctness, "
-                          "consistency, and clarity in the final answer.<|im_end|>\n"
-                          "<|im_start|>user\n" + text + "<|im_end|>\n<|im_start|>assistant\n<think>\n";
-    std::vector<llama_token> prompt = tokenize(vocab, text, !args.chat);
-    fprintf(stderr, "prompt: %zu tokens\n", prompt.size());
+    std::vector<llama_token> prompt = tokenize(vocab, args.chat ? chat_text(args.prompt) : args.prompt, !args.chat);
+    if (args.bench.empty()) fprintf(stderr, "prompt: %zu tokens\n", prompt.size());
 
     target_t tgt{target, mem, nullptr, {}, {}};
     std::unique_ptr<streamer_t> streamer;
@@ -2101,6 +2152,7 @@ int main(int argc, char ** argv) {
                     budget / 1048576.0);
         }
         if (!args.kl_base.empty()) streamer->n_full = 512;
+        if (args.residual_head) streamer->head_base = draft.m().output;
         streamer->init(gpu_dev, args.slots, std::max(args.chunk, args.budget + args.depth + 2), args.resident, budget);
         tgt.streamer = streamer.get();
     }
@@ -2116,104 +2168,171 @@ int main(int argc, char ** argv) {
     drf.mtp_k = args.mtp_k;
     const int E = target.hp.n_embd;
 
-    const double t0 = now_s();
-    std::vector<float> prompt_h;
-    int32_t first = tgt.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk, args.mtp ? &prompt_h : nullptr);
-    if (args.mtp) {
-        // MTP context: (h_{q-1}, t_q) at every prompt position (h_{-1} = 0), then the first
-        // generated token pairs with the last prompt position
-        std::vector<float> h((size_t) prompt.size() * E, 0.0f);
-        std::copy(prompt_h.begin(), prompt_h.end() - E, h.begin() + E);
-        drf.mtp_commit(h, std::vector<int32_t>(prompt.begin(), prompt.end()), 0);
-        drf.chain_h.assign(prompt_h.end() - E, prompt_h.end());
-    }
-    const double t_prefill = now_s() - t0;
-
-    int prefix_len = (int) prompt.size();
-    std::vector<int32_t> chain = {first};
-    std::vector<int32_t> out = {first};
-    int steps = 0;
-    double t_draft = 0, t_target = 0;
-    long accepted_total = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0, n_path_hit = 0, n_leaf = 0;
-    double spec_len = 0;
-    if (args.verbose) fprintf(stderr, "%s", piece(vocab, first).c_str());
-    const double t1 = now_s();
-    while ((int) out.size() < args.n_gen && !drf.eos.count(out.back())) {
-        if (prefix_len + (int) chain.size() + std::max(args.budget, (args.depth - 1) * drf.rows_per_level()) + 2 > mem.n_ctx) {
-            fprintf(stderr, "\ncontext full\n");
-            break;
-        }
-        const double a = now_s();
-        std::vector<int32_t> tree_tok;
-        std::vector<int> tree_par;
-        std::vector<int32_t> top1;
-        drf.build(prefix_len, chain, tree_tok, tree_par, top1);
-        const double b = now_s();
-        std::vector<float> vh;
-        std::vector<int32_t> greedy = tgt.verify(tree_tok, tree_par, prefix_len, (int) chain.size(), args.mtp ? &vh : nullptr);
-        const double c = now_s();
-        const size_t chain_len = chain.size();
-        std::vector<int> path;
-        int32_t bonus;
-        accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
-        for (size_t i = 0; i < top1.size(); ++i) {
-            if (top1[i] >= 0) { n_expanded++; n_agree += top1[i] == greedy[i]; }
-        }
-        {
-            // would a next tree drafted during this verification, assuming the draft's own
-            // most likely path and bonus, have been the right one?
-            std::unordered_map<int, std::unordered_map<int32_t, int>> kids;
-            for (size_t i = chain.size(); i < tree_tok.size(); ++i) kids[tree_par[i]][tree_tok[i]] = (int) i;
-            int cur = (int) chain.size() - 1;
-            std::vector<int> spath;
-            while (top1[cur] >= 0 && kids[cur].count(top1[cur])) { cur = kids[cur][top1[cur]]; spath.push_back(cur); }
-            const int32_t sbonus = top1[cur];
-            accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
-            n_spec_hit += spath == path && sbonus == bonus;
-            n_path_hit += spath == path;
-            n_leaf += top1[cur] < 0;
-            spec_len += (double) spath.size();
-        }
-        prefix_len += (int) chain.size();
-        chain.clear();
-        for (int i : path) chain.push_back(tree_tok[i]);
-        chain.push_back(bonus);
-        for (size_t i = 0; i < chain.size(); ++i) {
-            if (drf.eos.count(chain[i])) { chain.resize(i + 1); break; }
-        }
-        if (args.mtp) {
-            // the new chain's token i pairs with the hidden state at the position before it: the
-            // old root's for the first, then the accepted path's
-            drf.chain_h.clear();
-            for (size_t i = 0; i < chain.size(); ++i) {
-                const int node = i == 0 ? (int) chain_len - 1 : path[i - 1];
-                drf.chain_h.insert(drf.chain_h.end(), vh.begin() + (size_t) node * E, vh.begin() + (size_t) (node + 1) * E);
+    {
+        // warm the draft's CUDA graphs: ggml captures a graph only after two identical calls in a
+        // row, so each padded chain length would otherwise launch ~2000 kernels singly twice per
+        // generation. Chains at position 0 with no levels (min_gain infinite); what they write
+        // (KV and MTP cells from 0, pool slots) is overwritten before anything reads it
+        std::vector<int32_t> wt, wp, w1;
+        for (int npad = 8; npad <= 64 && npad <= mem.n_ctx / 4; npad *= 2) {
+            for (int rep = 0; rep < 2; ++rep) {
+                drf.min_gain = INFINITY;
+                drf.chain_h.assign((size_t) npad * E, 0.0f);
+                drf.build(0, std::vector<int32_t>(npad, 0), wt, wp, w1);
             }
         }
-        for (int32_t t : chain) {
-            out.push_back(t);
-            if (args.verbose) fprintf(stderr, "%s", piece(vocab, t).c_str());
-        }
-        steps++;
-        t_draft += b - a;
-        t_target += c - b;
-        accepted_total += (long) path.size();
-        if (args.verbose) {
-            fprintf(stderr, "\n  [step %d: %zu tree nodes, accepted %zu, draft %.0f ms, target %.0f ms]\n",
-                    steps, tree_tok.size() - chain_len, path.size(), (b - a) * 1e3, (c - b) * 1e3);
-        }
+        drf.min_gain = args.min_gain;
     }
-    const double t_gen = now_s() - t1;
-    if ((int) out.size() > args.n_gen) out.resize(args.n_gen);
 
+    // one generation from a fresh cache; counters of the drafter and the target are reset first
+    struct gen_t {
+        std::vector<int32_t> out;
+        double t_prefill = 0, t_gen = 0, t_draft = 0, t_target = 0, spec_len = 0;
+        int steps = 0;
+        long accepted = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0, n_path_hit = 0, n_leaf = 0;
+    };
+    auto generate = [&](const std::vector<llama_token> & prompt) {
+        gen_t g;
+        mem.clear_committed();
+        drf.n_early_stops = 0;
+        drf.tm = {};
+        drf.n_guess = drf.n_guess_hit = drf.n_guess_top1 = drf.n_level_fwd = drf.n_level_nodes = 0;
+        const double t0 = now_s();
+        std::vector<float> prompt_h;
+        int32_t first = tgt.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk, args.mtp ? &prompt_h : nullptr);
+        if (args.mtp) {
+            // MTP context: (h_{q-1}, t_q) at every prompt position (h_{-1} = 0), then the first
+            // generated token pairs with the last prompt position
+            std::vector<float> h((size_t) prompt.size() * E, 0.0f);
+            std::copy(prompt_h.begin(), prompt_h.end() - E, h.begin() + E);
+            drf.mtp_commit(h, std::vector<int32_t>(prompt.begin(), prompt.end()), 0);
+            drf.chain_h.assign(prompt_h.end() - E, prompt_h.end());
+        }
+        g.t_prefill = now_s() - t0;
+
+        int prefix_len = (int) prompt.size();
+        std::vector<int32_t> chain = {first};
+        std::vector<int32_t> & out = g.out;
+        out = {first};
+        if (args.verbose) fprintf(stderr, "%s", piece(vocab, first).c_str());
+        const double t1 = now_s();
+        while ((int) out.size() < args.n_gen && !drf.eos.count(out.back())) {
+            if (prefix_len + (int) chain.size() + std::max(args.budget, (args.depth - 1) * drf.rows_per_level()) + 2 > mem.n_ctx) {
+                fprintf(stderr, "\ncontext full\n");
+                break;
+            }
+            const double a = now_s();
+            std::vector<int32_t> tree_tok;
+            std::vector<int> tree_par;
+            std::vector<int32_t> top1;
+            NVTX_PUSH("draft");
+            drf.build(prefix_len, chain, tree_tok, tree_par, top1);
+            NVTX_POP();
+            const double b = now_s();
+            NVTX_PUSH("verify");
+            std::vector<float> vh;
+            std::vector<int32_t> greedy = tgt.verify(tree_tok, tree_par, prefix_len, (int) chain.size(), args.mtp ? &vh : nullptr);
+            NVTX_POP();
+            const double c = now_s();
+            const size_t chain_len = chain.size();
+            std::vector<int> path;
+            int32_t bonus;
+            accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
+            for (size_t i = 0; i < top1.size(); ++i) {
+                if (top1[i] >= 0) { g.n_expanded++; g.n_agree += top1[i] == greedy[i]; }
+            }
+            {
+                // would a next tree drafted during this verification, assuming the draft's own
+                // most likely path and bonus, have been the right one?
+                std::unordered_map<int, std::unordered_map<int32_t, int>> kids;
+                for (size_t i = chain.size(); i < tree_tok.size(); ++i) kids[tree_par[i]][tree_tok[i]] = (int) i;
+                int cur = (int) chain.size() - 1;
+                std::vector<int> spath;
+                while (top1[cur] >= 0 && kids[cur].count(top1[cur])) { cur = kids[cur][top1[cur]]; spath.push_back(cur); }
+                const int32_t sbonus = top1[cur];
+                g.n_spec_hit += spath == path && sbonus == bonus;
+                g.n_path_hit += spath == path;
+                g.n_leaf += top1[cur] < 0;
+                g.spec_len += (double) spath.size();
+            }
+            prefix_len += (int) chain.size();
+            chain.clear();
+            for (int i : path) chain.push_back(tree_tok[i]);
+            chain.push_back(bonus);
+            for (size_t i = 0; i < chain.size(); ++i) {
+                if (drf.eos.count(chain[i])) { chain.resize(i + 1); break; }
+            }
+            if (args.mtp) {
+                // the new chain's token i pairs with the hidden state at the position before it: the
+                // old root's for the first, then the accepted path's
+                drf.chain_h.clear();
+                for (size_t i = 0; i < chain.size(); ++i) {
+                    const int node = i == 0 ? (int) chain_len - 1 : path[i - 1];
+                    drf.chain_h.insert(drf.chain_h.end(), vh.begin() + (size_t) node * E, vh.begin() + (size_t) (node + 1) * E);
+                }
+            }
+            for (int32_t t : chain) {
+                out.push_back(t);
+                if (args.verbose) fprintf(stderr, "%s", piece(vocab, t).c_str());
+            }
+            g.steps++;
+            g.t_draft += b - a;
+            g.t_target += c - b;
+            g.accepted += (long) path.size();
+            if (args.verbose) {
+                fprintf(stderr, "\n  [step %d: %zu tree nodes, accepted %zu, draft %.0f ms, target %.0f ms]\n",
+                        g.steps, tree_tok.size() - chain_len, path.size(), (b - a) * 1e3, (c - b) * 1e3);
+            }
+        }
+        g.t_gen = now_s() - t1;
+        if ((int) out.size() > args.n_gen) out.resize(args.n_gen);
+        return g;
+    };
+
+    if (!args.bench.empty()) {
+        // one line per prompt, then totals: tok/s over all tokens, per-step means over all steps
+        std::ifstream f(args.bench);
+        if (!f) DIE("cannot read %s", args.bench.c_str());
+        std::string line;
+        long tok = 0, steps = 0, acc = 0, fwd = 0, n_exp = 0, n_agr = 0, guess = 0, guess_top1 = 0;
+        double t_gen = 0, t_draft = 0, t_target = 0, t_fwd = 0, sum_tps = 0;
+        int n = 0;
+        while (std::getline(f, line)) {
+            if (line.empty()) continue;
+            const nlohmann::json j = nlohmann::json::parse(line);
+            const bool chat = j.value("chat", true);
+            const std::string name = j.value("name", std::to_string(n));
+            std::vector<llama_token> pr = tokenize(vocab, chat ? chat_text(j.at("prompt").get<std::string>()) : j.at("prompt").get<std::string>(), !chat);
+            const gen_t g = generate(pr);
+            const double tps = g.out.size() / g.t_gen;
+            printf("bench %-16s %4zu prompt, %4zu tok in %6.2f s: %6.2f tok/s, %3d steps, %5.2f acc/step, draft %4.0f ms, target %4.0f ms, agree %.3f\n",
+                   name.c_str(), pr.size(), g.out.size(), g.t_gen, tps, g.steps, g.steps ? (double) g.accepted / g.steps : 0.0,
+                   g.steps ? g.t_draft / g.steps * 1e3 : 0.0, g.steps ? g.t_target / g.steps * 1e3 : 0.0,
+                   g.n_expanded ? (double) g.n_agree / g.n_expanded : 0.0);
+            fflush(stdout);
+            tok += (long) g.out.size(); steps += g.steps; acc += g.accepted; t_gen += g.t_gen; t_draft += g.t_draft; t_target += g.t_target;
+            fwd += drf.tm.calls; t_fwd += drf.tm.build + drf.tm.alloc + drf.tm.compute; n_exp += g.n_expanded; n_agr += g.n_agree;
+            guess += drf.n_guess; guess_top1 += drf.n_guess_top1; sum_tps += tps; ++n;
+        }
+        printf("bench total: %d prompts, %ld tokens in %.1f s: %.2f tok/s (mean of prompts %.2f); %.2f acc/step over %ld steps; "
+               "per step draft %.1f ms (%.2f forwards of %.1f ms), target %.1f ms; agree %.4f; mtp guesses = top-1 %.3f\n",
+               n, tok, t_gen, tok / t_gen, n ? sum_tps / n : 0.0, steps ? (double) acc / steps : 0.0, steps,
+               steps ? t_draft / steps * 1e3 : 0.0, steps ? (double) fwd / steps : 0.0, fwd ? t_fwd / fwd * 1e3 : 0.0,
+               steps ? t_target / steps * 1e3 : 0.0, n_exp ? (double) n_agr / n_exp : 0.0, guess ? (double) guess_top1 / guess : 0.0);
+        return 0;
+    }
+
+    const gen_t gr = generate(prompt);
+    const std::vector<int32_t> & out = gr.out;
+    const int steps = gr.steps;
     std::string generated;
     for (int32_t t : out) generated += piece(vocab, t);
     printf("%s\n", generated.c_str());
 
-    fprintf(stderr, "\nprefill %.2f s (%zu tokens)\n", t_prefill, prompt.size());
+    fprintf(stderr, "\nprefill %.2f s (%zu tokens)\n", gr.t_prefill, prompt.size());
     fprintf(stderr, "generated %zu tokens in %.2f s: %.2f tok/s, %d steps, %.2f tokens/step (%.2f accepted)\n",
-            out.size(), t_gen, out.size() / t_gen, steps, steps ? (double) (out.size() - 1) / steps : 0.0,
-            steps ? (double) accepted_total / steps : 0.0);
+            out.size(), gr.t_gen, out.size() / gr.t_gen, steps, steps ? (double) (out.size() - 1) / steps : 0.0,
+            steps ? (double) gr.accepted / steps : 0.0);
     fprintf(stderr, "drafting stopped early (expected gain < %.2f) at %ld of %d steps\n", args.min_gain, drf.n_early_stops, steps);
     if (args.mtp) {
         fprintf(stderr, "mtp: %ld guesses run, %ld its parent's top-1, %ld in its top-%d; %.2f nodes expanded per level forward (%ld forwards)\n",
@@ -2221,15 +2340,15 @@ int main(int argc, char ** argv) {
                 drf.n_level_fwd ? (double) drf.n_level_nodes / drf.n_level_fwd : 0.0, drf.n_level_fwd);
     }
     fprintf(stderr, "the draft's own path and bonus were exactly right at %ld of %d steps (its path averaged %.1f tokens)\n",
-            n_spec_hit, steps, steps ? spec_len / steps : 0.0);
+            gr.n_spec_hit, steps, steps ? gr.spec_len / steps : 0.0);
     fprintf(stderr, "the target accepted the draft's whole top-1 path at %ld of %d steps (it ended at an unexpanded leaf at %ld)\n",
-            n_path_hit, steps, n_leaf);
-    fprintf(stderr, "draft top-1 = target greedy at %ld of %ld expanded nodes (%.3f)\n", n_agree, n_expanded,
-            n_expanded ? (double) n_agree / n_expanded : 0.0);
+            gr.n_path_hit, steps, gr.n_leaf);
+    fprintf(stderr, "draft top-1 = target greedy at %ld of %ld expanded nodes (%.3f)\n", gr.n_agree, gr.n_expanded,
+            gr.n_expanded ? (double) gr.n_agree / gr.n_expanded : 0.0);
     fprintf(stderr, "per step: draft %.0f ms (%d forwards: build %.1f, alloc %.1f, compute %.1f ms each), target %.0f ms\n",
-            steps ? t_draft / steps * 1e3 : 0.0, drf.tm.calls, drf.tm.calls ? drf.tm.build / drf.tm.calls * 1e3 : 0.0,
+            steps ? gr.t_draft / steps * 1e3 : 0.0, drf.tm.calls, drf.tm.calls ? drf.tm.build / drf.tm.calls * 1e3 : 0.0,
             drf.tm.calls ? drf.tm.alloc / drf.tm.calls * 1e3 : 0.0, drf.tm.calls ? drf.tm.compute / drf.tm.calls * 1e3 : 0.0,
-            steps ? t_target / steps * 1e3 : 0.0);
+            steps ? gr.t_target / steps * 1e3 : 0.0);
 
     if (args.check_serial && !streamer) DIE("--check-serial needs --stream");
     if (args.check_serial) {
