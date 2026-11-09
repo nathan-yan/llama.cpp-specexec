@@ -429,13 +429,20 @@ struct memory_t {
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
     int n_ctx = 0, n_pool = 0;
-    std::vector<ggml_tensor *> k, v;          // attention: [head_dim*n_head_kv, n_ctx] f16
+    std::vector<ggml_tensor *> k, v;          // attention: [head_dim*n_head_kv, n_ctx], type_k / type_v
+    ggml_type type_k = GGML_TYPE_F16, type_v = GGML_TYPE_F16;
+    size_t bytes_kv = 0, bytes_pool = 0;      // for the startup report
     std::vector<ggml_tensor *> conv, ssm;     // committed: [conv_ch, 3], [S, S, H_v, 1]
     std::vector<ggml_tensor *> pconv, pssm;   // draft pool: [conv_ch, 3*n_pool], [S*S*H_v, n_pool]
 
-    void init(const hparams_t & hp, int n_ctx_, int n_pool_, ggml_type pool_type, ggml_backend_buffer_type_t buft) {
+    void init(const hparams_t & hp, int n_ctx_, int n_pool_, ggml_type pool_type, ggml_type type_k_, ggml_type type_v_,
+              ggml_backend_buffer_type_t buft) {
         n_ctx  = GGML_PAD(n_ctx_, 256);
         n_pool = n_pool_;
+        type_k = type_k_;
+        type_v = type_v_;
+        // the conv pool is 2% of the pool's bytes and goes through get_rows/set_rows: keep it 16-bit
+        const ggml_type conv_pool_type = ggml_is_quantized(pool_type) ? GGML_TYPE_BF16 : pool_type;
         ggml_init_params ip = { ggml_tensor_overhead() * 8 * hp.n_layer, nullptr, true };
         ctx = ggml_init(ip);
         k.assign(hp.n_layer, nullptr); v = k; conv = k; ssm = k; pconv = k; pssm = k;
@@ -445,11 +452,13 @@ struct memory_t {
                 conv[il]  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_ch, hp.d_conv - 1);
                 ssm[il]   = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hp.S, hp.S, hp.H_v, 1);
                 // pool rows are gathered to f32 before use, so they can be stored narrower
-                pconv[il] = ggml_new_tensor_2d(ctx, pool_type, hp.conv_ch, (hp.d_conv - 1) * n_pool);
+                pconv[il] = ggml_new_tensor_2d(ctx, conv_pool_type, hp.conv_ch, (hp.d_conv - 1) * n_pool);
                 pssm[il]  = ggml_new_tensor_2d(ctx, pool_type, hp.S * hp.S * hp.H_v, n_pool);
+                bytes_pool += ggml_nbytes(pconv[il]) + ggml_nbytes(pssm[il]);
             } else {
-                k[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_ctx);
-                v[il] = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv_dim, n_ctx);
+                k[il] = ggml_new_tensor_2d(ctx, type_k, kv_dim, n_ctx);
+                v[il] = ggml_new_tensor_2d(ctx, type_v, kv_dim, n_ctx);
+                bytes_kv += ggml_nbytes(k[il]) + ggml_nbytes(v[il]);
             }
         }
         buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
@@ -468,8 +477,8 @@ struct memory_t {
         ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
         mtp_ctx = ggml_init(ip);
         const int kv_dim = hp.head_dim * hp.n_head_kv;
-        k.push_back(ggml_new_tensor_2d(mtp_ctx, GGML_TYPE_F16, kv_dim, n_mtp));
-        v.push_back(ggml_new_tensor_2d(mtp_ctx, GGML_TYPE_F16, kv_dim, n_mtp));
+        k.push_back(ggml_new_tensor_2d(mtp_ctx, type_k, kv_dim, n_mtp));
+        v.push_back(ggml_new_tensor_2d(mtp_ctx, type_v, kv_dim, n_mtp));
         mtp_buf = ggml_backend_alloc_ctx_tensors_from_buft(mtp_ctx, buft);
         if (!mtp_buf) DIE("failed to allocate the MTP cache");
         ggml_backend_buffer_clear(mtp_buf, 0);
@@ -535,13 +544,17 @@ struct shape_t {
     bool to_pool;
 };
 
+// attention width for a batch that needs cells [0, need): rounded up to KV_BUCKET cells, so the
+// graph's shapes (and the draft's CUDA graphs, a re-warm of ~2000 single launches each) change once
+// per KV_BUCKET tokens of context, while a long cache is not read (and, quantized, converted to f16
+// by flash attention) past what the batch can see
+static constexpr int KV_BUCKET = 2048;
+static int kv_width(int need, int n_cells) { return std::min(n_cells, GGML_PAD(std::max(need, 1), KV_BUCKET)); }
+
 static shape_t shape_of(const batch_t & b, const memory_t & mem) {
     shape_t sh;
     sh.n       = (int) b.tok.size();
-    // the whole cache, masked: a width that follows the context would change the graph's shapes
-    // every 256 cells, and each change costs the draft's forwards their CUDA graphs (a re-warm of
-    // ~2000 single launches); attention over the full cache is a fraction of a millisecond
-    sh.n_kv    = mem.n_ctx;
+    sh.n_kv    = kv_width(std::max(b.n_kv, b.kv_start + sh.n), mem.n_ctx);
     sh.n_out   = (int) b.out_conv_idx.size() / 3;
     sh.n_src   = (int) b.src_slots.size();
     sh.n_stack = b.n_stack;
@@ -714,8 +727,8 @@ static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t
                             hp.freq_base, hp.freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
         ggml_build_forward_expand(gf, ggml_set_rows(c, mem.k[il], ggml_reshape_2d(c, K, kv_dim, n), in.kv_idx));
         ggml_build_forward_expand(gf, ggml_set_rows(c, mem.v[il], V, in.kv_idx));
-        ggml_tensor * kc = ggml_view_3d(c, mem.k[il], hd, hp.n_head_kv, sh.n_kv, hd * 2, mem.k[il]->nb[1], 0);
-        ggml_tensor * vc = ggml_view_3d(c, mem.v[il], hd, hp.n_head_kv, sh.n_kv, hd * 2, mem.v[il]->nb[1], 0);
+        ggml_tensor * kc = ggml_view_3d(c, mem.k[il], hd, hp.n_head_kv, sh.n_kv, ggml_row_size(mem.k[il]->type, hd), mem.k[il]->nb[1], 0);
+        ggml_tensor * vc = ggml_view_3d(c, mem.v[il], hd, hp.n_head_kv, sh.n_kv, ggml_row_size(mem.v[il]->type, hd), mem.v[il]->nb[1], 0);
         ggml_tensor * fa = ggml_flash_attn_ext(c, ggml_permute(c, Q, 0, 2, 1, 3), ggml_permute(c, kc, 0, 2, 1, 3),
                                                ggml_permute(c, vc, 0, 2, 1, 3), in.mask, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
         ggml_prec_set_acc(fa, GGML_PREC_F32);
@@ -756,7 +769,7 @@ static mtp_inputs_t mtp_inputs(ggml_context * c, const memory_t & mem, const std
     for (int i = 0; i < n; ++i) hi = std::max(hi, cell[i] + 1);
     m.sh = {};
     m.sh.n = n;
-    m.sh.n_kv = mem.n_mtp;   // fixed, as in shape_of
+    m.sh.n_kv = kv_width(hi, mem.n_mtp);   // bucketed, as in shape_of
     GGML_ASSERT(hi <= mem.n_mtp);
     auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
     m.in.pos    = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
@@ -1864,7 +1877,7 @@ static std::vector<llama_token> stock_greedy(llama_model * model, const std::vec
 }
 
 struct args_t {
-    std::string target, draft, lora, prompt, prompt_file, pool_type = "bf16";
+    std::string target, draft, lora, prompt, prompt_file, pool_type = "bf16", type_k = "f16", type_v = "f16";
     float lora_scale = 1.0f;
     // q8_0 suits A (long rows); B's rows are only rank wide, where q8_0's vector kernel idles most threads
     std::string lora_type_a = "keep", lora_type_b = "f16";
@@ -1904,6 +1917,8 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "--pool")         a.pool = std::stoi(next());
         else if (s == "--topk")         a.topk = std::stoi(next());
         else if (s == "--pool-type")    a.pool_type = next();
+        else if (s == "-ctk" || s == "--cache-type-k") a.type_k = next();
+        else if (s == "-ctv" || s == "--cache-type-v") a.type_v = next();
         else if (s == "--slots")        a.slots = std::stoi(next());
         else if (s == "--resident")     { const std::string v = next(); a.resident = v == "auto" ? -1 : std::stoi(v); }
         else if (s == "--resident-margin") a.resident_margin = std::stoi(next());
@@ -2115,13 +2130,26 @@ int main(int argc, char ** argv) {
     }
 
     memory_t mem;
-    const ggml_type pool_type = args.pool_type == "f32" ? GGML_TYPE_F32 : args.pool_type == "bf16" ? GGML_TYPE_BF16 : GGML_TYPE_F16;
-    mem.init(target.hp, args.n_ctx, args.pool + 1, pool_type, ggml_backend_dev_buffer_type(gpu_dev));
+    auto cache_type = [](const std::string & t, const char * what) {
+        if (t == "f32")  return GGML_TYPE_F32;
+        if (t == "f16")  return GGML_TYPE_F16;
+        if (t == "bf16") return GGML_TYPE_BF16;
+        if (t == "q8_0") return GGML_TYPE_Q8_0;
+        if (t == "q4_0") return GGML_TYPE_Q4_0;
+        DIE("%s: f32, f16, bf16, q8_0 or q4_0", what);
+    };
+    const ggml_type pool_type = cache_type(args.pool_type, "--pool-type");
+    if (pool_type == GGML_TYPE_Q4_0) DIE("--pool-type: f32, f16, bf16 or q8_0");
+    mem.init(target.hp, args.n_ctx, args.pool + 1, pool_type, cache_type(args.type_k, "-ctk"), cache_type(args.type_v, "-ctv"),
+             ggml_backend_dev_buffer_type(gpu_dev));
     if (args.mtp) {
         if (args.mtp_k < 1 || args.mtp_k > 4) DIE("--mtp-k: 1 to 4");
         mem.init_mtp(draft.hp, ggml_backend_dev_buffer_type(gpu_dev), mem.n_ctx + args.mtp_k * (args.depth * 2 * args.width + 2));
     }
-    fprintf(stderr, "cache: %.2f GiB (n_ctx %d, pool %d)\n", ggml_backend_buffer_get_size(mem.buf) / 1073741824.0, mem.n_ctx, mem.n_pool);
+    fprintf(stderr, "cache: %.2f GiB (n_ctx %d, pool %d): KV %s/%s %.0f MiB, pool %s %.0f MiB, MTP KV %.0f MiB\n",
+            ggml_backend_buffer_get_size(mem.buf) / 1073741824.0, mem.n_ctx, mem.n_pool, ggml_type_name(mem.type_k),
+            ggml_type_name(mem.type_v), mem.bytes_kv / 1048576.0, args.pool_type.c_str(), mem.bytes_pool / 1048576.0,
+            mem.mtp_buf ? ggml_backend_buffer_get_size(mem.mtp_buf) / 1048576.0 : 0.0);
 
     const llama_vocab * vocab = llama_model_get_vocab(target.lm);
     std::vector<llama_token> prompt = tokenize(vocab, args.chat ? chat_text(args.prompt) : args.prompt, !args.chat);
