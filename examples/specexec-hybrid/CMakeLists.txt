@@ -2,9 +2,16 @@ set(TARGET llama-specexec-hybrid)
 add_executable(${TARGET} specexec-hybrid.cpp)
 install(TARGETS ${TARGET} RUNTIME)
 # builds its own graphs over llama_model's tensors, so it reads the internal headers
-target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
 target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
+# NVTX ranges (draft, verify, ...) for nsys; header-only, inert without a profiler attached
+find_package(CUDAToolkit QUIET)
+if (CUDAToolkit_FOUND)
+    target_compile_definitions(${TARGET} PRIVATE SPECEXEC_NVTX)
+    target_include_directories(${TARGET} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(${TARGET} PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 set(TARGET llama-residual)
 add_executable(${TARGET} residual.cpp)
