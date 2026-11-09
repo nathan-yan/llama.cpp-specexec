@@ -248,6 +248,18 @@ gated_delta_net_tree_cuda(const float * q,
                     const int i = r * lanes_per_col + lane_in_col;
                     s_shard[r] = __half2float(src[i / QK8_0].d) * src[i / QK8_0].qs[i % QK8_0];
                 }
+            } else if constexpr (std::is_same<T, block_q5_1>::value) {
+                const block_q5_1 * src = states_in + (node.x * state_in_stride + head_col) / QK5_1;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i  = r * lanes_per_col + lane_in_col;
+                    const int j  = i % QK5_1;
+                    const block_q5_1 & blk = src[i / QK5_1];
+                    const uint32_t qh = *(const uint32_t *) blk.qh;
+                    const int q = ((blk.qs[j % (QK5_1/2)] >> (j < QK5_1/2 ? 0 : 4)) & 0xF) | (((qh >> j) & 1) << 4);
+                    const float2 dm = __half22float2(blk.dm);
+                    s_shard[r] = dm.x * q + dm.y;
+                }
             } else {
                 const T * src = states_in + node.x * state_in_stride + head_col;
 #pragma unroll
@@ -353,6 +365,45 @@ gated_delta_net_tree_cuda(const float * q,
                         o[b].d = __float2half(d);
                     }
                 }
+            } else if constexpr (std::is_same<T, block_q5_1>::value) {
+                // as ggml's quantize_f32_q5_1_block, with the block spread over the column's lanes: lane l
+                // holds elements l + k*lanes_per_col, so element j and its nibble partner j + 16 are in the
+                // same lane (whole qs bytes per lane), and only qh's 32 bits are combined across lanes
+                static_assert((QK5_1/2) % lanes_per_col == 0 && S_v % QK5_1 == 0, "q5_1 pool needs whole blocks per column");
+                constexpr int rpb  = QK5_1 / lanes_per_col;
+                constexpr int half = (QK5_1/2) / lanes_per_col;   // rows between nibble partners
+                block_q5_1 * o = states_out + (node.w * out_stride + head_col) / QK5_1;
+#pragma unroll
+                for (int b = 0; b < S_v / QK5_1; b++) {
+                    float mn = s_shard[b * rpb], mx = s_shard[b * rpb];
+#pragma unroll
+                    for (int r = b * rpb + 1; r < (b + 1) * rpb; r++) {
+                        mn = fminf(mn, s_shard[r]);
+                        mx = fmaxf(mx, s_shard[r]);
+                    }
+                    mn = -warp_reduce_max<lanes_per_col>(-mn);
+                    mx =  warp_reduce_max<lanes_per_col>(mx);
+                    const float d  = (mx - mn) / 31;
+                    const float id = d != 0.0f ? 1.0f / d : 0.0f;
+                    uint32_t qh = 0;
+#pragma unroll
+                    for (int r = b * rpb; r < b * rpb + half; r++) {
+                        const int j  = (r * lanes_per_col + lane_in_col) % QK5_1;   // < QK5_1/2
+                        const int x0 = min(31, (int) ((s_shard[r]        - mn) * id + 0.5f));
+                        const int x1 = min(31, (int) ((s_shard[r + half] - mn) * id + 0.5f));
+                        o[b].qs[j] = (uint8_t) ((x0 & 0xF) | ((x1 & 0xF) << 4));
+                        qh |= (uint32_t) ((x0 >> 4) & 1) << j;
+                        qh |= (uint32_t) ((x1 >> 4) & 1) << (j + QK5_1/2);
+                    }
+#pragma unroll
+                    for (int off = lanes_per_col / 2; off > 0; off >>= 1) {
+                        qh |= __shfl_xor_sync(0xffffffff, qh, off, lanes_per_col);
+                    }
+                    if (lane_in_col == 0) {
+                        o[b].dm = make_half2(__float2half(d), __float2half(mn));
+                        *(uint32_t *) o[b].qh = qh;
+                    }
+                }
             } else {
                 T * o = states_out + node.w * out_stride + head_col;
 #pragma unroll
@@ -414,8 +465,8 @@ static void launch_gated_delta_net_tree(ggml_backend_cuda_context & ctx, ggml_te
         init_fastdiv_values(src_q->ne[1]), 1.0f / sqrtf((float) S_v)
 
     switch (S_v) {
-        case 16:  if constexpr (!std::is_same<T, block_q8_0>::value) { ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<16, KDA, T>, launch_params, GDN_TREE_ARGS); break; }
-                  GGML_ABORT("q8_0 states need S_v >= 32");
+        case 16:  if constexpr (!std::is_same<T, block_q8_0>::value && !std::is_same<T, block_q5_1>::value) { ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<16, KDA, T>, launch_params, GDN_TREE_ARGS); break; }
+                  GGML_ABORT("quantized states need S_v >= 32");
         case 32:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<32,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
         case 64:  ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<64,  KDA, T>, launch_params, GDN_TREE_ARGS); break;
         case 128: ggml_cuda_kernel_launch(gated_delta_net_tree_cuda<128, KDA, T>, launch_params, GDN_TREE_ARGS); break;
@@ -591,6 +642,7 @@ void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor *
             case GGML_TYPE_F16:  kda ? launch_gated_delta_net_tree<true, half>(ctx, dst)        : launch_gated_delta_net_tree<false, half>(ctx, dst);        break;
             case GGML_TYPE_BF16: kda ? launch_gated_delta_net_tree<true, nv_bfloat16>(ctx, dst) : launch_gated_delta_net_tree<false, nv_bfloat16>(ctx, dst); break;
             case GGML_TYPE_Q8_0: kda ? launch_gated_delta_net_tree<true, block_q8_0>(ctx, dst)  : launch_gated_delta_net_tree<false, block_q8_0>(ctx, dst);  break;
+            case GGML_TYPE_Q5_1: kda ? launch_gated_delta_net_tree<true, block_q5_1>(ctx, dst)  : launch_gated_delta_net_tree<false, block_q5_1>(ctx, dst);  break;
             default: GGML_ABORT("unsupported state type");
         }
         return;

@@ -1559,7 +1559,7 @@ struct drafter_t {
         free_slots.clear();
         tree_nodes.clear();
         threshold = INFINITY;
-        for (int s = mem.n_pool - 2; s >= 0; --s) free_slots.push_back(s);  // the last slot is scratch
+        for (int s = mem.n_pool - 3; s >= 0; --s) free_slots.push_back(s);  // the last two are scratch (see expand)
         const int m = (int) chain.size();
         for (int i = 0; i < m; ++i) nodes.push_back({chain[i], i - 1, 0.0f, prefix + i});
         root = m - 1;
@@ -1644,11 +1644,15 @@ struct drafter_t {
         }
     }
 
-    // every level runs rows_per_level() rows, padded with dummies that read and write the scratch
-    // pool slot and their own KV cell: one graph shape for all levels, so CUDA graphs are reused
+    // every level runs rows_per_level() rows, padded with dummies that use their own KV cell and
+    // scratch pool slots: one graph shape for all levels, so CUDA graphs are reused. Dummies read
+    // scratch_in, which is never written (zero), and write scratch_out, which is never read: a single
+    // slot read and written by every dummy of every level carried a state iterated without end,
+    // which under a q5_1 pool's requantization grew past fp16 range, and the NaN rows' argmax then
+    // fed the MTP block's embedding lookup an invalid token
     void expand(const std::vector<int> & batch, int kv_len) {
         const int n = rows_per_level();
-        const int scratch = mem.n_pool - 1;
+        const int scratch_in = mem.n_pool - 1, scratch_out = mem.n_pool - 2;
         batch_t b;
         b.to_pool   = true;
         b.kv_start  = kv_len;
@@ -1697,7 +1701,7 @@ struct drafter_t {
                 b.pos.push_back(nd.pos + 1);
                 b.visible[r] = b.visible[r - 1];
                 b.visible[r].push_back(kv_len + r);
-                b.src_slots.push_back(scratch);
+                b.src_slots.push_back(scratch_in);
                 const int32_t w[4] = {3 * (r - 1) + 1, 3 * (r - 1) + 2, R + r - 1, R + r};
                 b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
                 b.tree[4 * r + 3] = it.gslot;
@@ -1713,12 +1717,12 @@ struct drafter_t {
             b.tok.push_back(0);
             b.pos.push_back(0);
             b.visible[r] = {kv_len + r};
-            b.src_slots.push_back(scratch);
-            b.tree[4 * r + 0] = scratch;
+            b.src_slots.push_back(scratch_in);
+            b.tree[4 * r + 0] = scratch_in;
             const int32_t w[4] = {3 * r, 3 * r + 1, 3 * r + 2, R + r};
             b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
-            b.tree[4 * r + 3] = scratch;
-            b.out_slots.push_back(scratch);
+            b.tree[4 * r + 3] = scratch_out;
+            b.out_slots.push_back(scratch_out);
             b.out_conv_idx.insert(b.out_conv_idx.end(), w + 1, w + 4);
             b.rows.push_back(r);
         }
@@ -1789,7 +1793,7 @@ struct drafter_t {
             if (!best.count(i)) idle.push_back(i);
             else if (!protect.count(i)) worst.push_back(i);
         }
-        const int short_by = std::min(rows_per_level(), mem.n_pool - 1) - (int) free_slots.size() - (int) idle.size();
+        const int short_by = std::min(rows_per_level(), mem.n_pool - 2) - (int) free_slots.size() - (int) idle.size();
         std::stable_sort(worst.begin(), worst.end(), [&](int a, int b) { return best[a] > best[b]; });
         if (short_by > 0 && (int) worst.size() > short_by) worst.resize(short_by);
         if (short_by <= 0) worst.clear();
@@ -2135,12 +2139,14 @@ int main(int argc, char ** argv) {
         if (t == "f16")  return GGML_TYPE_F16;
         if (t == "bf16") return GGML_TYPE_BF16;
         if (t == "q8_0") return GGML_TYPE_Q8_0;
+        if (t == "q5_1") return GGML_TYPE_Q5_1;
         if (t == "q4_0") return GGML_TYPE_Q4_0;
-        DIE("%s: f32, f16, bf16, q8_0 or q4_0", what);
+        DIE("%s: f32, f16, bf16, q8_0, q5_1 or q4_0", what);
     };
     const ggml_type pool_type = cache_type(args.pool_type, "--pool-type");
-    if (pool_type == GGML_TYPE_Q4_0) DIE("--pool-type: f32, f16, bf16 or q8_0");
-    mem.init(target.hp, args.n_ctx, args.pool + 1, pool_type, cache_type(args.type_k, "-ctk"), cache_type(args.type_v, "-ctv"),
+    if (pool_type == GGML_TYPE_Q4_0) DIE("--pool-type: f32, f16, bf16, q8_0 or q5_1");
+    if (args.type_k == "q5_1" || args.type_v == "q5_1") DIE("-ctk/-ctv: f32, f16, bf16, q8_0 or q4_0");
+    mem.init(target.hp, args.n_ctx, args.pool + 2, pool_type, cache_type(args.type_k, "-ctk"), cache_type(args.type_v, "-ctv"),
              ggml_backend_dev_buffer_type(gpu_dev));
     if (args.mtp) {
         if (args.mtp_k < 1 || args.mtp_k > 4) DIE("--mtp-k: 1 to 4");
