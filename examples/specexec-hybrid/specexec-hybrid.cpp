@@ -524,6 +524,10 @@ struct batch_t {
     std::vector<int32_t> mtp_cell;
     std::vector<std::vector<int>> mtp_visible;
     int mtp_prefix = 0;
+    // --mtp-len 2 (mtp_k 1): the MTP block again on its own output and guess, at the row's position
+    // + 2, K/V into mtp_cell2, seeing mtp_visible2; it guesses the token after the guess
+    std::vector<int32_t> mtp_cell2;
+    std::vector<std::vector<int>> mtp_visible2;
 };
 
 struct result_t {
@@ -532,6 +536,7 @@ struct result_t {
     std::vector<float>   top_lp;
     std::vector<int32_t> mtp_tok;             // --mtp: per row and j, the token the MTP block was given
     std::vector<int32_t> mtp_guess;           // and its argmax: the guess for that token's successor
+    std::vector<int32_t> mtp_guess2;          // --mtp-len 2: per row, the guess for the guess's successor
 };
 
 struct inputs_t {
@@ -866,8 +871,8 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         ggml_build_forward_expand(gf, top_ids);
         ggml_build_forward_expand(gf, top_lp);
     }
-    ggml_tensor * mtp_tok = nullptr, * mtp_guess = nullptr;
-    mtp_inputs_t mi;
+    ggml_tensor * mtp_tok = nullptr, * mtp_guess = nullptr, * mtp_guess2 = nullptr;
+    mtp_inputs_t mi, mi2;
     ggml_tensor * mtp_hidx = nullptr;
     std::vector<int32_t> hidx;
     if (!b.mtp_cell.empty()) {
@@ -889,6 +894,17 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         ggml_set_output(mtp_tok);
         ggml_set_output(mtp_guess);
         ggml_build_forward_expand(gf, mtp_guess);
+        if (!b.mtp_cell2.empty()) {
+            // as stock llama.cpp chains it: the block's normed output stands in for the hidden state
+            GGML_ASSERT(K == 1 && (int) b.mtp_cell2.size() == nr);
+            std::vector<int> mpos2(nr);
+            for (int r = 0; r < nr; ++r) mpos2[r] = b.pos[b.rows[r]] + 2;
+            mi2 = mtp_inputs(c, mem, mpos2, b.mtp_cell2, b.mtp_prefix, b.mtp_visible2);
+            ggml_tensor * hm2 = mtp_block(c, gf, net, mem, hm, mtp_guess, mi2.in, mi2.sh);
+            mtp_guess2 = ggml_argmax(c, net.mm(c, M.output, M.output, hm2));
+            ggml_set_output(mtp_guess2);
+            ggml_build_forward_expand(gf, mtp_guess2);
+        }
     }
     const double t1 = now_s();
 
@@ -898,6 +914,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
     upload(tok, b.tok);
     upload_all(in, host_inputs(b, sh));
     if (mtp_tok) mtp_upload(mi);
+    if (mtp_guess2) mtp_upload(mi2);
     if (mtp_hidx) upload(mtp_hidx, hidx);
     if (ggml_backend_sched_graph_compute(net.sched, gf) != GGML_STATUS_SUCCESS) DIE("compute failed");
 
@@ -918,6 +935,10 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         r.mtp_guess.resize(b.mtp_cell.size());
         ggml_backend_tensor_get(mtp_tok,   r.mtp_tok.data(),   0, ggml_nbytes(mtp_tok));
         ggml_backend_tensor_get(mtp_guess, r.mtp_guess.data(), 0, ggml_nbytes(mtp_guess));
+    }
+    if (mtp_guess2) {
+        r.mtp_guess2.resize(b.mtp_cell2.size());
+        ggml_backend_tensor_get(mtp_guess2, r.mtp_guess2.data(), 0, ggml_nbytes(mtp_guess2));
     }
     const double t3 = now_s();
     ggml_backend_sched_reset(net.sched);
@@ -1407,6 +1428,8 @@ struct dnode_t {
     int     mtp_cell  = -1;   // the MTP cell of this node's own pair (its parent's row, this token)
     int32_t mtp_tok[4]   = {-1, -1, -1, -1};  // once expanded: the tokens its MTP rows were given
     int32_t mtp_guess[4] = {-1, -1, -1, -1};  // and each row's guess for the child after that token
+    int32_t guess2    = -1;   // --mtp-len 2: the guess for the child after `guess`
+    int32_t mtp_guess2 = -1;  // once expanded: its MTP rows' second guess
 };
 
 struct cand_t {
@@ -1433,8 +1456,11 @@ struct drafter_t {
     // which token to try: its probability is the draft's own, from the child's row
     bool mtp = false;
     int mtp_k = 1;                // MTP rows per expanded node: its mtp_k most likely children
+    int mtp_len = 1;              // guesses per chain: 2 also runs the guess's own guess as a row
+    int rows = 0;                 // rows per level forward (0: one per popped node and per guess)
     std::vector<float> chain_h;   // per chain token, the target's hidden state at the position before it
     long n_guess = 0, n_guess_hit = 0, n_guess_top1 = 0, n_level_fwd = 0, n_level_nodes = 0;
+    long n_guess2 = 0, n_guess2_hit = 0, n_guess2_top1 = 0;
 
     std::vector<dnode_t> nodes;
     std::vector<cand_t>  heap;   // min-heap on nll via std::greater
@@ -1443,8 +1469,10 @@ struct drafter_t {
     float threshold = INFINITY;
     int prefix_len = 0, root = 0;
 
-    int rows_per_level() const { return mtp ? 2 * width : width; }
-    int mtp_cell(int kv, int j) const { const int C = prefix_len + root + 1; return C + mtp_k * (kv - C + 1) + j; }
+    int rows_per_level() const { return rows > 0 ? rows : mtp ? (1 + mtp_len) * width : width; }
+    // per draft KV cell, mtp_k first-step cells, then (--mtp-len 2) one second-step cell
+    int mtp_stride() const { return mtp_k + (mtp_len > 1 ? 1 : 0); }
+    int mtp_cell(int kv, int j) const { const int C = prefix_len + root + 1; return C + mtp_stride() * (kv - C + 1) + j; }
 
     void heap_push(const cand_t & cnd) { heap.push_back(cnd); std::push_heap(heap.begin(), heap.end(), std::greater<>()); }
     cand_t heap_pop() { std::pop_heap(heap.begin(), heap.end(), std::greater<>()); cand_t x = heap.back(); heap.pop_back(); return x; }
@@ -1452,7 +1480,11 @@ struct drafter_t {
     int add_node(int32_t token, int parent, float nll) {
         dnode_t nd{token, parent, nll, nodes[parent].pos + 1};
         for (int j = 0; j < mtp_k; ++j) {
-            if (nodes[parent].mtp_tok[j] == token) { nd.guess = nodes[parent].mtp_guess[j]; nd.mtp_cell = mtp_cell(nodes[parent].kv, j); }
+            if (nodes[parent].mtp_tok[j] == token) {
+                nd.guess = nodes[parent].mtp_guess[j];
+                nd.mtp_cell = mtp_cell(nodes[parent].kv, j);
+                if (j == 0) nd.guess2 = nodes[parent].mtp_guess2;
+            }
         }
         nodes.push_back(nd);
         const int id = (int) nodes.size() - 1;
@@ -1476,6 +1508,7 @@ struct drafter_t {
             nodes[node].mtp_tok[j]   = r.mtp_tok[(size_t) row * mtp_k + j];
             nodes[node].mtp_guess[j] = r.mtp_guess[(size_t) row * mtp_k + j];
         }
+        if (!r.mtp_guess2.empty()) nodes[node].mtp_guess2 = r.mtp_guess2[row];
         if (!std::isfinite(parent_nll)) return;
         for (int j = 0; j < topk; ++j) {
             if (!std::isfinite(lp[j]) || ids[j] == skip) continue;
@@ -1514,6 +1547,16 @@ struct drafter_t {
                 b.mtp_cell[k * mtp_k + j] = cell;
                 b.mtp_visible[k * mtp_k + j] = v;
                 b.mtp_visible[k * mtp_k + j].push_back(cell);
+            }
+        }
+        if (mtp_len > 1) {
+            // the second step sees what the first did, plus the first step's pair
+            b.mtp_cell2.resize(n);
+            b.mtp_visible2.assign(n, {});
+            for (int k = 0; k < n; ++k) {
+                b.mtp_cell2[k] = mtp_cell(kv0 + k, mtp_k);
+                b.mtp_visible2[k] = b.mtp_visible[k];
+                b.mtp_visible2[k].push_back(b.mtp_cell2[k]);
             }
         }
     }
@@ -1662,7 +1705,7 @@ struct drafter_t {
         b.visible.resize(n);
         b.tree.assign(4 * n, -1);
         const int R = 3 * n;  // rows of the gathered parents' conv states
-        struct item_t { int node, row, grow = -1; int32_t gtok = -1; int gslot = -1; };
+        struct item_t { int node, row, grow = -1; int32_t gtok = -1; int gslot = -1; int grow2 = -1; int32_t gtok2 = -1; int gslot2 = -1; };
         std::vector<item_t> items;
         int r = 0;
         for (int id : batch) {
@@ -1710,6 +1753,26 @@ struct drafter_t {
                 b.rows.push_back(r);
                 ++r;
                 n_guess++;
+                if (mtp_len > 1 && nd.guess2 >= 0 && !eos.count(nd.guess2) && !free_slots.empty() && r + 1 + later <= n) {
+                    // the guess's own guess, continuing the guessed row's state
+                    it.grow2  = r;
+                    it.gtok2  = nd.guess2;
+                    it.gslot2 = free_slots.back();
+                    free_slots.pop_back();
+                    b.tok.push_back(nd.guess2);
+                    b.pos.push_back(nd.pos + 2);
+                    b.visible[r] = b.visible[r - 1];
+                    b.visible[r].push_back(kv_len + r);
+                    b.src_slots.push_back(scratch);
+                    const int32_t w2[4] = {w[1], w[2], w[3], R + r};
+                    b.conv_idx.insert(b.conv_idx.end(), w2, w2 + 4);
+                    b.tree[4 * r + 3] = it.gslot2;
+                    b.out_slots.push_back(it.gslot2);
+                    b.out_conv_idx.insert(b.out_conv_idx.end(), w2 + 1, w2 + 4);
+                    b.rows.push_back(r);
+                    ++r;
+                    n_guess2++;
+                }
             }
             items.push_back(it);
         }
@@ -1734,6 +1797,7 @@ struct drafter_t {
             for (const item_t & it : items) {
                 path_of[it.row] = it.node;
                 if (it.grow >= 0) path_of[it.grow] = it.node;
+                if (it.grow2 >= 0) path_of[it.grow2] = it.node;
             }
             mtp_fields(b, kv_len, path_of);
         }
@@ -1745,6 +1809,7 @@ struct drafter_t {
             const int c = it.node;
             const float parent_nll = nodes[c].slot >= 0 ? nodes[c].nll : INFINITY;
             int32_t skip = -1;
+            int gnode = -1;   // the guessed child's node, when the guess is in c's top-k
             n_level_nodes++;
             if (it.grow >= 0) {
                 const float * lp = res.top_lp.data() + (size_t) it.row * topk;
@@ -1753,21 +1818,43 @@ struct drafter_t {
                 while (j < topk && ids[j] != it.gtok) ++j;
                 n_guess_top1 += nodes[c].top1 == it.gtok || ids[std::max_element(lp, lp + topk) - lp] == it.gtok;
                 if (j < topk && std::isfinite(lp[j]) && std::isfinite(parent_nll)) {
-                    const int g = add_node(it.gtok, c, nodes[c].nll - lp[j]);
+                    const int g = gnode = add_node(it.gtok, c, nodes[c].nll - lp[j]);
                     nodes[g].kv   = kv_len + it.grow;
                     nodes[g].slot = it.gslot;
-                    push_row(res, it.grow, g, nodes[g].nll);
+                    // the second guess, scored by the first guess's row: it is a node when it is in
+                    // that row's top-k (its MTP pair cell is set by add_node once g's row is pushed)
+                    float lp2 = -INFINITY;
+                    if (it.grow2 >= 0) {
+                        const float * lpg = res.top_lp.data() + (size_t) it.grow * topk;
+                        const int32_t * idg = res.top_ids.data() + (size_t) it.grow * topk;
+                        int j2 = 0;
+                        while (j2 < topk && idg[j2] != it.gtok2) ++j2;
+                        n_guess2_top1 += idg[std::max_element(lpg, lpg + topk) - lpg] == it.gtok2;
+                        if (j2 < topk) lp2 = lpg[j2];
+                    }
+                    const bool hit2 = std::isfinite(lp2);
+                    push_row(res, it.grow, g, nodes[g].nll, hit2 ? it.gtok2 : -1);
+                    if (hit2) {
+                        const int g2 = add_node(it.gtok2, g, nodes[g].nll - lp2);
+                        nodes[g2].kv   = kv_len + it.grow2;
+                        nodes[g2].slot = it.gslot2;
+                        push_row(res, it.grow2, g2, nodes[g2].nll);
+                        n_guess2_hit++;
+                        n_level_nodes++;
+                    } else if (it.gslot2 >= 0) {
+                        free_slots.push_back(it.gslot2);
+                    }
                     skip = it.gtok;
                     n_guess_hit++;
                     n_level_nodes++;
                 } else {
                     free_slots.push_back(it.gslot);
+                    if (it.gslot2 >= 0) free_slots.push_back(it.gslot2);
                 }
             }
             push_row(res, it.row, c, parent_nll, skip);
             if (skip >= 0) {
-                const int g = (int) nodes.size() - 1;
-                for (int j = 0; j < mtp_k; ++j) if (nodes[c].mtp_tok[j] == skip) nodes[g].mtp_cell = mtp_cell(nodes[c].kv, j);
+                for (int j = 0; j < mtp_k; ++j) if (nodes[c].mtp_tok[j] == skip) nodes[gnode].mtp_cell = mtp_cell(nodes[c].kv, j);
             }
         }
         trim_heap();
@@ -1898,6 +1985,8 @@ struct args_t {
     std::string bench;              // JSONL of {"name", "prompt", "chat"}: generate each, print totals
     bool mtp = false;               // the draft's MTP block guesses grandchildren (drafter_t::mtp)
     int mtp_k = 1;                  // MTP rows per expanded node (its most likely children)
+    int mtp_len = 1;                // guesses chained per popped node (drafter_t::mtp_len)
+    int rows = 0;                   // rows per level forward (0: width x (1 + mtp_len))
     bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
 };
 
@@ -1938,6 +2027,8 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "--bench")        a.bench = next();
         else if (s == "--mtp")          a.mtp = true;
         else if (s == "--mtp-k")        a.mtp_k = std::stoi(next());
+        else if (s == "--mtp-len")      a.mtp_len = std::stoi(next());
+        else if (s == "--rows")         a.rows = std::stoi(next());
         else if (s == "--draft-head-host") a.draft_head_host = true;
         else if (s == "--chat")         a.chat = true;
         else if (s == "--check-greedy") a.check = true;
@@ -2150,7 +2241,11 @@ int main(int argc, char ** argv) {
              ggml_backend_dev_buffer_type(gpu_dev));
     if (args.mtp) {
         if (args.mtp_k < 1 || args.mtp_k > 4) DIE("--mtp-k: 1 to 4");
-        mem.init_mtp(draft.hp, ggml_backend_dev_buffer_type(gpu_dev), mem.n_ctx + args.mtp_k * (args.depth * 2 * args.width + 2));
+        if (args.mtp_len < 1 || args.mtp_len > 2) DIE("--mtp-len: 1 or 2");
+        if (args.mtp_len > 1 && args.mtp_k > 1) DIE("--mtp-len 2 needs --mtp-k 1");
+        const int rpl = args.rows > 0 ? args.rows : (1 + args.mtp_len) * args.width;
+        mem.init_mtp(draft.hp, ggml_backend_dev_buffer_type(gpu_dev),
+                     mem.n_ctx + (args.mtp_k + (args.mtp_len > 1)) * (args.depth * rpl + 2));
     }
     fprintf(stderr, "cache: %.2f GiB (n_ctx %d, pool %d): KV %s/%s %.0f MiB, pool %s %.0f MiB, MTP KV %.0f MiB\n",
             ggml_backend_buffer_get_size(mem.buf) / 1073741824.0, mem.n_ctx, mem.n_pool, ggml_type_name(mem.type_k),
@@ -2200,6 +2295,9 @@ int main(int argc, char ** argv) {
     drf.min_gain = args.min_gain;
     drf.mtp = args.mtp;
     drf.mtp_k = args.mtp_k;
+    drf.mtp_len = args.mtp_len;
+    drf.rows = args.rows;
+    if (drf.rows > 0 && drf.rows < args.width) DIE("--rows: at least --width");
     const int E = target.hp.n_embd;
 
     {
@@ -2231,6 +2329,7 @@ int main(int argc, char ** argv) {
         drf.n_early_stops = 0;
         drf.tm = {};
         drf.n_guess = drf.n_guess_hit = drf.n_guess_top1 = drf.n_level_fwd = drf.n_level_nodes = 0;
+        drf.n_guess2 = drf.n_guess2_hit = drf.n_guess2_top1 = 0;
         const double t0 = now_s();
         std::vector<float> prompt_h;
         int32_t first = tgt.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk, args.mtp ? &prompt_h : nullptr);
@@ -2330,6 +2429,7 @@ int main(int argc, char ** argv) {
         std::string line;
         long tok = 0, steps = 0, acc = 0, fwd = 0, n_exp = 0, n_agr = 0, guess = 0, guess_top1 = 0;
         double t_gen = 0, t_draft = 0, t_target = 0, t_fwd = 0, sum_tps = 0;
+        long guess2 = 0, guess2_hit = 0, lvl_fwd = 0, lvl_nodes = 0;
         int n = 0;
         while (std::getline(f, line)) {
             if (line.empty()) continue;
@@ -2347,7 +2447,10 @@ int main(int argc, char ** argv) {
             tok += (long) g.out.size(); steps += g.steps; acc += g.accepted; t_gen += g.t_gen; t_draft += g.t_draft; t_target += g.t_target;
             fwd += drf.tm.calls; t_fwd += drf.tm.build + drf.tm.alloc + drf.tm.compute; n_exp += g.n_expanded; n_agr += g.n_agree;
             guess += drf.n_guess; guess_top1 += drf.n_guess_top1; sum_tps += tps; ++n;
+            guess2 += drf.n_guess2; guess2_hit += drf.n_guess2_hit; lvl_fwd += drf.n_level_fwd; lvl_nodes += drf.n_level_nodes;
         }
+        printf("bench mtp: second guesses %ld run, %ld in the first guess's top-k; %.2f nodes per level forward\n",
+               guess2, guess2_hit, lvl_fwd ? (double) lvl_nodes / lvl_fwd : 0.0);
         printf("bench total: %d prompts, %ld tokens in %.1f s: %.2f tok/s (mean of prompts %.2f); %.2f acc/step over %ld steps; "
                "per step draft %.1f ms (%.2f forwards of %.1f ms), target %.1f ms; agree %.4f; mtp guesses = top-1 %.3f\n",
                n, tok, t_gen, tok / t_gen, n ? sum_tps / n : 0.0, steps ? (double) acc / steps : 0.0, steps,
@@ -2372,6 +2475,10 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "mtp: %ld guesses run, %ld its parent's top-1, %ld in its top-%d; %.2f nodes expanded per level forward (%ld forwards)\n",
                 drf.n_guess, drf.n_guess_top1, drf.n_guess_hit, args.topk,
                 drf.n_level_fwd ? (double) drf.n_level_nodes / drf.n_level_fwd : 0.0, drf.n_level_fwd);
+        if (args.mtp_len > 1) {
+            fprintf(stderr, "mtp: %ld second guesses run, %ld the first guess's top-1, %ld in its top-%d\n",
+                    drf.n_guess2, drf.n_guess2_top1, drf.n_guess2_hit, args.topk);
+        }
     }
     fprintf(stderr, "the draft's own path and bonus were exactly right at %ld of %d steps (its path averaged %.1f tokens)\n",
             gr.n_spec_hit, steps, steps ? gr.spec_len / steps : 0.0);
