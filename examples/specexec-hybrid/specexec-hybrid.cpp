@@ -1445,6 +1445,7 @@ struct drafter_t {
     int budget, depth, width, topk;
     double min_gain = 0.0;
     long n_early_stops = 0;
+    long n_orphan_pops = 0;   // popped candidates left as leaves because the pool evicted their parent's state
     std::unordered_set<int32_t> eos;
     timing_t tm;
     std::map<int, std::vector<uint8_t>> arena_chain;   // per padded chain length
@@ -1647,6 +1648,7 @@ struct drafter_t {
                 const cand_t cnd = heap_pop();
                 if (cnd.nll >= threshold) continue;
                 const int id = add_node(cnd.token, cnd.parent, cnd.nll);
+                if (!eos.count(cnd.token) && nodes[cnd.parent].evicted) n_orphan_pops++;
                 if (!eos.count(cnd.token) && !nodes[cnd.parent].evicted) {
                     batch.push_back(id);
                     rows += 1 + (mtp && nodes[id].guess >= 0 && !eos.count(nodes[id].guess));
@@ -1763,7 +1765,7 @@ struct drafter_t {
                     b.pos.push_back(nd.pos + 2);
                     b.visible[r] = b.visible[r - 1];
                     b.visible[r].push_back(kv_len + r);
-                    b.src_slots.push_back(scratch);
+                    b.src_slots.push_back(scratch_in);
                     const int32_t w2[4] = {w[1], w[2], w[3], R + r};
                     b.conv_idx.insert(b.conv_idx.end(), w2, w2 + 4);
                     b.tree[4 * r + 3] = it.gslot2;
@@ -2327,6 +2329,7 @@ int main(int argc, char ** argv) {
         gen_t g;
         mem.clear_committed();
         drf.n_early_stops = 0;
+        drf.n_orphan_pops = 0;
         drf.tm = {};
         drf.n_guess = drf.n_guess_hit = drf.n_guess_top1 = drf.n_level_fwd = drf.n_level_nodes = 0;
         drf.n_guess2 = drf.n_guess2_hit = drf.n_guess2_top1 = 0;
@@ -2427,7 +2430,7 @@ int main(int argc, char ** argv) {
         std::ifstream f(args.bench);
         if (!f) DIE("cannot read %s", args.bench.c_str());
         std::string line;
-        long tok = 0, steps = 0, acc = 0, fwd = 0, n_exp = 0, n_agr = 0, guess = 0, guess_top1 = 0;
+        long tok = 0, steps = 0, acc = 0, fwd = 0, n_exp = 0, n_agr = 0, guess = 0, guess_top1 = 0, orphans = 0;
         double t_gen = 0, t_draft = 0, t_target = 0, t_fwd = 0, sum_tps = 0;
         long guess2 = 0, guess2_hit = 0, lvl_fwd = 0, lvl_nodes = 0;
         int n = 0;
@@ -2446,16 +2449,16 @@ int main(int argc, char ** argv) {
             fflush(stdout);
             tok += (long) g.out.size(); steps += g.steps; acc += g.accepted; t_gen += g.t_gen; t_draft += g.t_draft; t_target += g.t_target;
             fwd += drf.tm.calls; t_fwd += drf.tm.build + drf.tm.alloc + drf.tm.compute; n_exp += g.n_expanded; n_agr += g.n_agree;
-            guess += drf.n_guess; guess_top1 += drf.n_guess_top1; sum_tps += tps; ++n;
+            guess += drf.n_guess; guess_top1 += drf.n_guess_top1; orphans += drf.n_orphan_pops; sum_tps += tps; ++n;
             guess2 += drf.n_guess2; guess2_hit += drf.n_guess2_hit; lvl_fwd += drf.n_level_fwd; lvl_nodes += drf.n_level_nodes;
         }
         printf("bench mtp: second guesses %ld run, %ld in the first guess's top-k; %.2f nodes per level forward\n",
                guess2, guess2_hit, lvl_fwd ? (double) lvl_nodes / lvl_fwd : 0.0);
         printf("bench total: %d prompts, %ld tokens in %.1f s: %.2f tok/s (mean of prompts %.2f); %.2f acc/step over %ld steps; "
-               "per step draft %.1f ms (%.2f forwards of %.1f ms), target %.1f ms; agree %.4f; mtp guesses = top-1 %.3f\n",
+               "per step draft %.1f ms (%.2f forwards of %.1f ms), target %.1f ms; agree %.4f; mtp guesses = top-1 %.3f; orphaned pops/step %.2f\n",
                n, tok, t_gen, tok / t_gen, n ? sum_tps / n : 0.0, steps ? (double) acc / steps : 0.0, steps,
                steps ? t_draft / steps * 1e3 : 0.0, steps ? (double) fwd / steps : 0.0, fwd ? t_fwd / fwd * 1e3 : 0.0,
-               steps ? t_target / steps * 1e3 : 0.0, n_exp ? (double) n_agr / n_exp : 0.0, guess ? (double) guess_top1 / guess : 0.0);
+               steps ? t_target / steps * 1e3 : 0.0, n_exp ? (double) n_agr / n_exp : 0.0, guess ? (double) guess_top1 / guess : 0.0, steps ? (double) orphans / steps : 0.0);
         return 0;
     }
 
