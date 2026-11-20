@@ -237,6 +237,42 @@ struct net_t {
         return y;
     }
 
+    // --draft-vocab: the lm_head cut to a subset of its rows (frequency-ranked tokens) and each row's
+    // token id. The draft can then only propose those tokens, but its every level forward reads a
+    // fraction of the head; the target's --residual-head still adds the full draft head.
+    ggml_tensor * head = nullptr, * head_ids = nullptr;
+    ggml_context * head_ctx = nullptr;
+    ggml_backend_buffer_t head_buf = nullptr;
+
+    std::vector<int32_t> head_tok;   // host copy of head_ids
+
+    ggml_tensor * out() const { return head ? head : m().output; }
+
+    // head row indices (a 1-d I32 tensor) to token ids
+    ggml_tensor * tok_of(ggml_context * c, ggml_tensor * idx) const {
+        if (!head) return idx;
+        return ggml_reshape_1d(c, ggml_get_rows(c, head_ids, idx), ggml_nelements(idx));
+    }
+
+    void cut_head(const std::vector<int32_t> & ids, ggml_backend_buffer_type_t buft) {
+        const ggml_tensor * W = m().output;
+        if (!W->buffer || ggml_backend_buffer_is_host(W->buffer)) DIE("--draft-vocab needs the draft's lm_head in VRAM");
+        const size_t rb = W->nb[1];
+        std::vector<uint8_t> rows(ids.size() * rb);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] < 0 || ids[i] >= W->ne[1]) DIE("--draft-vocab: token %d outside the lm_head", ids[i]);
+            ggml_backend_tensor_get(W, rows.data() + i * rb, (size_t) ids[i] * rb, rb);
+        }
+        ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+        head_ctx = ggml_init(ip);
+        head     = ggml_new_tensor_2d(head_ctx, W->type, W->ne[0], (int64_t) ids.size());
+        head_ids = ggml_new_tensor_2d(head_ctx, GGML_TYPE_I32, 1, (int64_t) ids.size());
+        head_buf = ggml_backend_alloc_ctx_tensors_from_buft(head_ctx, buft);
+        ggml_backend_tensor_set(head, rows.data(), 0, rows.size());
+        ggml_backend_tensor_set(head_ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+        head_tok = ids;
+    }
+
     // Linears of one input whose weights lie back to back in one buffer (same type and row size)
     // run as one product over a tensor spanning them: one kernel and one quantization of the input
     // instead of one per linear. Keyed by the first weight; staged copies never qualify.
@@ -857,15 +893,15 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         for (int r0 = 0; r0 < nr; r0 += HEAD_CHUNK) {
             const int rn = std::min(HEAD_CHUNK, nr - r0);
             ggml_tensor * xr = ggml_view_2d(c, x, hp.n_embd, rn, x->nb[1], r0 * x->nb[1]);
-            ggml_tensor * am = ggml_argmax(c, net.mm(c, M.output, M.output, xr));
+            ggml_tensor * am = net.tok_of(c, ggml_argmax(c, net.mm(c, M.output, net.out(), xr)));
             ggml_set_output(am);
             ggml_build_forward_expand(gf, am);
             outs.push_back(am);
         }
     } else {
-        probs = ggml_soft_max(c, net.mm(c, M.output, M.output, x));                   // [V, nr]
+        probs = ggml_soft_max(c, net.mm(c, M.output, net.out(), x));                   // [V, nr]
         top_ids = ggml_top_k(c, probs, b.topk);                                         // [k, nr]
-        top_lp  = ggml_log(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, hp.n_vocab, nr), top_ids));
+        top_lp  = ggml_log(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, probs->ne[0], nr), top_ids));
         ggml_set_output(top_ids);
         ggml_set_output(top_lp);
         ggml_build_forward_expand(gf, top_ids);
@@ -883,14 +919,14 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         mi = mtp_inputs(c, mem, mpos, b.mtp_cell, b.mtp_prefix, b.mtp_visible);
         ggml_tensor * hx = x;
         if (K == 1) {
-            mtp_tok = ggml_argmax(c, probs);                                           // [nr]
+            mtp_tok = net.tok_of(c, ggml_argmax(c, probs));                            // [nr]
         } else {
-            mtp_tok  = ggml_reshape_1d(c, ggml_cont(c, ggml_top_k(c, probs, K)), K * nr);  // [K * nr], any order per row
+            mtp_tok  = net.tok_of(c, ggml_reshape_1d(c, ggml_cont(c, ggml_top_k(c, probs, K)), K * nr));  // [K * nr], any order per row
             mtp_hidx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, K * nr));
             hx = ggml_get_rows(c, x, mtp_hidx);
         }
         ggml_tensor * hm = mtp_block(c, gf, net, mem, hx, mtp_tok, mi.in, mi.sh);
-        mtp_guess = ggml_argmax(c, net.mm(c, M.output, M.output, hm));
+        mtp_guess = net.tok_of(c, ggml_argmax(c, net.mm(c, M.output, net.out(), hm)));
         ggml_set_output(mtp_tok);
         ggml_set_output(mtp_guess);
         ggml_build_forward_expand(gf, mtp_guess);
@@ -901,7 +937,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
             for (int r = 0; r < nr; ++r) mpos2[r] = b.pos[b.rows[r]] + 2;
             mi2 = mtp_inputs(c, mem, mpos2, b.mtp_cell2, b.mtp_prefix, b.mtp_visible2);
             ggml_tensor * hm2 = mtp_block(c, gf, net, mem, hm, mtp_guess, mi2.in, mi2.sh);
-            mtp_guess2 = ggml_argmax(c, net.mm(c, M.output, M.output, hm2));
+            mtp_guess2 = net.tok_of(c, ggml_argmax(c, net.mm(c, M.output, net.out(), hm2)));
             ggml_set_output(mtp_guess2);
             ggml_build_forward_expand(gf, mtp_guess2);
         }
@@ -929,6 +965,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         r.top_lp.resize((size_t) b.topk * nr);
         ggml_backend_tensor_get(top_ids, r.top_ids.data(), 0, ggml_nbytes(top_ids));
         ggml_backend_tensor_get(top_lp,  r.top_lp.data(),  0, ggml_nbytes(top_lp));
+        if (net.head) for (int32_t & t : r.top_ids) t = net.head_tok[t];
     }
     if (mtp_tok) {
         r.mtp_tok.resize(b.mtp_cell.size());
@@ -1989,6 +2026,8 @@ struct args_t {
     int mtp_k = 1;                  // MTP rows per expanded node (its most likely children)
     int mtp_len = 1;                // guesses chained per popped node (drafter_t::mtp_len)
     int rows = 0;                   // rows per level forward (0: width x (1 + mtp_len))
+    std::string draft_vocab;        // ranked token ids, one per line: the draft's lm_head is cut to the first draft_vocab_n
+    int draft_vocab_n = 0;
     bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
 };
 
@@ -2032,6 +2071,8 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "--mtp-len")      a.mtp_len = std::stoi(next());
         else if (s == "--rows")         a.rows = std::stoi(next());
         else if (s == "--draft-head-host") a.draft_head_host = true;
+        else if (s == "--draft-vocab")  a.draft_vocab = next();
+        else if (s == "--draft-vocab-n") a.draft_vocab_n = std::stoi(next());
         else if (s == "--chat")         a.chat = true;
         else if (s == "--check-greedy") a.check = true;
         else if (s == "--no-fuse")      a.no_fuse = true;
@@ -2224,6 +2265,24 @@ int main(int argc, char ** argv) {
         lora.load(args.lora, dnet.m(), args.lora_scale, ggml_backend_dev_buffer_type(gpu_dev), lora_type(args.lora_type_a),
                   lora_type(args.lora_type_b));
         dnet.lora = &lora;
+    }
+    if (!args.draft_vocab.empty()) {
+        if (self_draft || dnet.lora) DIE("--draft-vocab needs -md and no --lora");
+        std::ifstream f(args.draft_vocab);
+        if (!f) DIE("cannot open %s", args.draft_vocab.c_str());
+        std::vector<int32_t> ids;
+        std::unordered_set<int32_t> seen;
+        for (int32_t t; (args.draft_vocab_n <= 0 || (int) ids.size() < args.draft_vocab_n) && f >> t;) {
+            if (seen.insert(t).second) ids.push_back(t);
+        }
+        // end-of-generation tokens must stay proposable, whatever the list's order
+        const llama_vocab * dv = llama_model_get_vocab(dnet.lm);
+        for (int t = 0; t < llama_vocab_n_tokens(dv); ++t) {
+            if (llama_vocab_is_eog(dv, t) && seen.insert(t).second) ids.push_back(t);
+        }
+        dnet.cut_head(ids, ggml_backend_dev_buffer_type(gpu_dev));
+        fprintf(stderr, "draft vocab: lm_head cut to %zu of %lld rows (%.0f MiB)\n", ids.size(),
+                (long long) dnet.m().output->ne[1], ggml_nbytes(dnet.head) / 1048576.0);
     }
 
     memory_t mem;
