@@ -9720,6 +9720,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {2, 3}, {1, 1}));
     }
+    // Q2_K at 2..8 columns (mmq-q2k-small.cu): ragged row tiles, KS = 12 (k = 6144), split-K (k = 17408),
+    // and row strides longer than k (k_v)
+    for (int64_t n : {2, 5, 8}) for (int64_t m : {77, 1000}) for (int64_t k : {768, 6144, 17408}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, k + 256));
+    }
     std::default_random_engine rng(0);
 
     // unary ops
@@ -12094,6 +12100,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // specexec-hybrid's Q2_K draft (Qwen3.8-27B): FFN gate/up and down, GDN qkv; a draft level is 8 rows.
+    // The single matrices fit the 4070's 36 MB L2 across reruns; the 4x-wide ones (117, 94 MB) stream from DRAM like the forward
+    for (int64_t n : {1, 4, 8, 16}) {
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{17408, 5120}, {5120, 17408}, {10240, 5120}, {4*17408, 5120}, {4*5120, 17408}, {6144, 5120}, {5120, 6144}, {12288, 5120}, {1024, 5120}, {48, 5120}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
