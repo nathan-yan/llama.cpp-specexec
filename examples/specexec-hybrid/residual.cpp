@@ -110,7 +110,7 @@ static double werr(const std::vector<float> & a, const std::vector<float> & b, c
 }
 
 int main(int argc, char ** argv) {
-    std::string ref_p, draft_p, cmp_p, imat_p, out_p, types_s = "q2_k,q3_k", out_type_s = "q2_k";
+    std::string ref_p, draft_p, cmp_p, imat_p, out_p, types_s = "q2_k,q3_k", out_type_s = "q2_k", head_type_s;
     bool head = false;
     int n_layer = 64;
     for (int i = 1; i < argc; ++i) {
@@ -123,6 +123,7 @@ int main(int argc, char ** argv) {
         else if (s == "--types")    types_s = next();
         else if (s == "--out")      out_p = next();
         else if (s == "--out-type") out_type_s = next();
+        else if (s == "--head-type") head_type_s = next();   // the lm_head has no imatrix entry, so i-quants cannot quantize it
         else if (s == "--head")     head = true;
         else if (s == "--n-layer")  n_layer = std::stoi(next());
         else DIE("unknown argument %s", s.c_str());
@@ -140,6 +141,9 @@ int main(int argc, char ** argv) {
     const ggml_type out_type = type_by_name(out_type_s);
     for (ggml_type t : types) ggml_quantize_init(t);
     ggml_quantize_init(out_type);
+    const ggml_type head_type = head_type_s.empty() ? out_type : type_by_name(head_type_s);
+    ggml_quantize_init(head_type);
+    std::map<std::string, ggml_type> out_types;
 
     gfile ref, draft, cmp;
     ref.open(ref_p);
@@ -203,9 +207,12 @@ int main(int argc, char ** argv) {
             const double e = werr(R, dq, w, ne0);
             a.res[j] += e; total.res[j] += e;
             a.bytes[j] += q.size(); total.bytes[j] += q.size();
-            if (!out_p.empty() && types[j] == out_type) out_data[n] = std::move(q);
+            if (!out_p.empty() && types[j] == out_type && n != "output.weight") { out_data[n] = std::move(q); out_types[n] = out_type; }
         }
-        if (!out_p.empty() && !out_data.count(n)) out_data[n] = quantize(out_type, R, ne0, imat);
+        if (!out_p.empty() && !out_data.count(n)) {
+            const ggml_type ot = n == "output.weight" ? head_type : out_type;
+            out_data[n] = quantize(ot, R, ne0, imat); out_types[n] = ot;
+        }
         if ((k + 1) % 50 == 0 || k + 1 == names.size()) fprintf(stderr, "  %zu/%zu\n", k + 1, names.size());
     }
 
@@ -229,7 +236,7 @@ int main(int argc, char ** argv) {
         for (int64_t i = 0; i < gguf_get_n_tensors(cmp.g); ++i) {
             const std::string n = gguf_get_tensor_name(cmp.g, i);
             const ggml_tensor * t = cmp.get(n);
-            ggml_tensor * o = ggml_new_tensor(oc, out_data.count(n) ? out_type : t->type, ggml_n_dims(t), t->ne);
+            ggml_tensor * o = ggml_new_tensor(oc, out_data.count(n) ? out_types[n] : t->type, ggml_n_dims(t), t->ne);
             ggml_set_name(o, n.c_str());
             gguf_add_tensor(og, o);
             order.push_back(n);

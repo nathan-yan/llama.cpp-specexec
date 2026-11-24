@@ -41,6 +41,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <memory>
 #include <limits>
 #include <regex>
@@ -566,10 +567,48 @@ struct batch_t {
     std::vector<std::vector<int>> mtp_visible2;
 };
 
+// --draft-temp: the draft's probabilities estimate what the model would sample, but a greedy target
+// takes the argmax, so a token at p = 0.6 is accepted far more often than 60% of the time. Tree
+// scores use p^(1/T), renormalized over the top-k and the remaining mass taken as one outcome
+// --draft-skip: decoder layers the draft's forward passes through. Their weights stay loaded, since the
+// residual target still adds them, so this saves draft compute only
+static const void * g_skip_net = nullptr;
+static std::vector<char> g_draft_skip;
+static float g_draft_temp = 1.0f;
+static float g_draft_temp_tie = -1.0f;   // --draft-temp-tie: temperature when the top two tie (<0: same as --draft-temp)
+static FILE * g_dist = nullptr;   // --dist-dump: keeps each row's unsharpened top-k
+static void sharpen_top_lp(std::vector<float> & lp, int topk, float T) {
+    for (size_t r = 0; r + topk <= lp.size(); r += topk) {
+        float * l = lp.data() + r;
+        float a = 1.0f / T;
+        if (g_draft_temp_tie >= 0) {
+            // interpolates by q2/q1, so a near-tie keeps more of its runner-up's probability
+            float l1 = -INFINITY, l2 = -INFINITY;
+            for (int j = 0; j < topk; ++j) {
+                if (l[j] > l1) { l2 = l1; l1 = l[j]; }
+                else if (l[j] > l2) l2 = l[j];
+            }
+            const float m = std::isfinite(l2) ? exp(l2 - l1) : 0.0f;
+            a = 1.0f / (T + (g_draft_temp_tie - T) * m);
+        }
+        double sum = 0, z = 0;
+        for (int j = 0; j < topk; ++j) {
+            if (!std::isfinite(l[j])) continue;
+            sum += exp((double) l[j]);
+            z += exp((double) a * l[j]);
+        }
+        z += pow(std::max(0.0, 1.0 - sum), (double) a);
+        const float lz = (float) log(z);
+        for (int j = 0; j < topk; ++j) if (std::isfinite(l[j])) l[j] = a * l[j] - lz;
+    }
+}
+
 struct result_t {
     std::vector<int32_t> argmax;              // per row
     std::vector<int32_t> top_ids;             // topk per row
     std::vector<float>   top_lp;
+    std::vector<float>   raw_lp;              // --dist-dump: top_lp before --draft-temp
+    std::vector<float>   h;                   // --dist-dump: per row, the normed hidden state the head reads
     std::vector<int32_t> mtp_tok;             // --mtp: per row and j, the token the MTP block was given
     std::vector<int32_t> mtp_guess;           // and its argmax: the guess for that token's successor
     std::vector<int32_t> mtp_guess2;          // --mtp-len 2: per row, the guess for the guess's successor
@@ -883,6 +922,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
 
     ggml_tensor * x = ggml_get_rows(c, M.tok_embd, tok);
     for (int il = 0; il < hp.n_layer; ++il) {
+        if (&net == g_skip_net && g_draft_skip[il]) continue;
         x = build_layer(c, gf, net, mem, il, x, in, sh, nullptr);
     }
     x = ggml_get_rows(c, rms(c, x, M.output_norm, hp.eps), in.rows);           // [n_embd, nr]
@@ -906,6 +946,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         ggml_set_output(top_lp);
         ggml_build_forward_expand(gf, top_ids);
         ggml_build_forward_expand(gf, top_lp);
+        if (g_dist) ggml_set_output(x);
     }
     ggml_tensor * mtp_tok = nullptr, * mtp_guess = nullptr, * mtp_guess2 = nullptr;
     mtp_inputs_t mi, mi2;
@@ -965,6 +1006,12 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         r.top_lp.resize((size_t) b.topk * nr);
         ggml_backend_tensor_get(top_ids, r.top_ids.data(), 0, ggml_nbytes(top_ids));
         ggml_backend_tensor_get(top_lp,  r.top_lp.data(),  0, ggml_nbytes(top_lp));
+        if (g_dist) {
+            r.raw_lp = r.top_lp;
+            r.h.resize((size_t) hp.n_embd * nr);
+            ggml_backend_tensor_get(x, r.h.data(), 0, r.h.size() * sizeof(float));
+        }
+        if (g_draft_temp != 1.0f || g_draft_temp_tie >= 0) sharpen_top_lp(r.top_lp, b.topk, g_draft_temp);
         if (net.head) for (int32_t & t : r.top_ids) t = net.head_tok[t];
     }
     if (mtp_tok) {
@@ -1386,6 +1433,9 @@ struct target_t {
     streamer_t * streamer = nullptr;
     timing_t     tm;
     std::vector<uint8_t> arena;
+    // --accept-ratio: the last verify's full logits, and each tree node's row in them
+    std::vector<float> full;
+    std::vector<int>   full_row;
 
     std::vector<int32_t> run(const batch_t & b) {
         return streamer ? streamer->forward(b) : forward(net, mem, b, arena, &tm).argmax;
@@ -1434,6 +1484,13 @@ struct target_t {
         std::vector<int32_t> am = run(b);
         std::vector<int32_t> greedy(tokens.size(), -1);
         for (int k = chain_len - 1; k < (int) tok.size(); ++k) greedy[order[k]] = am[k - (chain_len - 1)];
+        if (streamer && streamer->lgall) {
+            const size_t V = ggml_nelements(streamer->lg0), nr = tok.size() - (chain_len - 1);
+            full.resize(nr * V);
+            ggml_backend_tensor_get(streamer->lgall, full.data(), 0, full.size() * sizeof(float));
+            full_row.assign(tokens.size(), -1);
+            for (int k = chain_len - 1; k < (int) tok.size(); ++k) full_row[order[k]] = k - (chain_len - 1);
+        }
         if (h) {
             GGML_ASSERT(streamer);
             const int E = net.hp.n_embd, nr = (int) tok.size() - (chain_len - 1);
@@ -1467,6 +1524,11 @@ struct dnode_t {
     int32_t mtp_guess[4] = {-1, -1, -1, -1};  // and each row's guess for the child after that token
     int32_t guess2    = -1;   // --mtp-len 2: the guess for the child after `guess`
     int32_t mtp_guess2 = -1;  // once expanded: its MTP rows' second guess
+    float   top1_lp = 0;      // once expanded: the log-probability of top1
+    std::vector<int32_t> dist_ids;  // --dist-dump: once expanded, its top-k and unsharpened log-probs
+    std::vector<float>   dist_lp;
+    std::vector<float>   dist_h;
+    bool no_slot = false;           // expanded with no pool slot left, so its children were never candidates
 };
 
 struct cand_t {
@@ -1483,6 +1545,11 @@ struct drafter_t {
     double min_gain = 0.0;
     long n_early_stops = 0;
     long n_orphan_pops = 0;   // popped candidates left as leaves because the pool evicted their parent's state
+    // --tree-survey: why the last tree ended (0 depth, 1 min_gain, 2 no expandable candidate under the
+    // budget threshold, 3 candidates ran out), and per output node its reach NLL and top-1 log-prob
+    int end_reason = 0;
+    std::vector<float> out_nll, out_top1_lp;
+    std::vector<int> out_id;   // --dist-dump: per output node, its index in nodes
     std::unordered_set<int32_t> eos;
     timing_t tm;
     std::map<int, std::vector<uint8_t>> arena_chain;   // per padded chain length
@@ -1541,7 +1608,15 @@ struct drafter_t {
     void push_row(const result_t & r, int row, int node, float parent_nll, int32_t skip = -1) {
         const float * lp = r.top_lp.data() + (size_t) row * topk;
         const int32_t * ids = r.top_ids.data() + (size_t) row * topk;
-        nodes[node].top1 = ids[std::max_element(lp, lp + topk) - lp];
+        const int top_j = (int) (std::max_element(lp, lp + topk) - lp);
+        nodes[node].top1 = ids[top_j];
+        nodes[node].top1_lp = lp[top_j];
+        if (g_dist) {
+            nodes[node].dist_ids.assign(ids, ids + topk);
+            nodes[node].dist_lp.assign(r.raw_lp.begin() + (size_t) row * topk, r.raw_lp.begin() + (size_t) (row + 1) * topk);
+            const size_t He = net.hp.n_embd;
+            nodes[node].dist_h.assign(r.h.begin() + row * He, r.h.begin() + (row + 1) * He);
+        }
         for (int j = 0; j < (int) r.mtp_tok.size() / (int) (r.top_lp.size() / topk); ++j) {
             nodes[node].mtp_tok[j]   = r.mtp_tok[(size_t) row * mtp_k + j];
             nodes[node].mtp_guess[j] = r.mtp_guess[(size_t) row * mtp_k + j];
@@ -1676,6 +1751,7 @@ struct drafter_t {
         }
         int kv_len = prefix + m;
 
+        end_reason = 0;
         for (int level = 0; level < depth - 1; ++level) {
             // `width` nodes, each with its guess's row when it has one (filling spare rows with more
             // nodes instead was slower: they are low-reach siblings, like a wider level)
@@ -1691,17 +1767,17 @@ struct drafter_t {
                     rows += 1 + (mtp && nodes[id].guess >= 0 && !eos.count(nodes[id].guess));
                 }
             }
-            if (batch.empty()) break;
+            if (batch.empty()) { end_reason = 2; break; }
             // the batch's summed reach probability is the number of tokens it is expected to add to
             // the accepted path (if the draft is calibrated); below min_gain a level costs more
             // than it returns, and the popped nodes stay in the tree as leaves
             double gain = 0;
             for (int i : batch) gain += exp(-nodes[i].nll);
-            if (gain < min_gain) { n_early_stops++; break; }
+            if (gain < min_gain) { n_early_stops++; end_reason = 1; break; }
             expand(batch, kv_len);
             kv_len += rows_per_level();
             evict();
-            if (heap.empty()) break;
+            if (heap.empty()) { end_reason = 3; break; }
         }
 
         // the budget most likely tree nodes, closed under parents
@@ -1716,12 +1792,20 @@ struct drafter_t {
         for (int i = 0; i < m; ++i) out_par.push_back(i - 1);
         out_top1.assign(m, -1);
         out_top1[root] = nodes[root].top1;
+        out_nll.assign(m, 0.0f);
+        out_top1_lp.assign(m, 0.0f);
+        out_top1_lp[root] = nodes[root].top1_lp;
+        out_id.resize(m);
+        for (int i = 0; i < m; ++i) out_id[i] = i;
         for (int i : tree_nodes) {
             if (keep.count(i) && index.count(nodes[i].parent)) {
                 index[i] = (int) out_tok.size();
                 out_tok.push_back(nodes[i].token);
                 out_par.push_back(index[nodes[i].parent]);
                 out_top1.push_back(nodes[i].top1);
+                out_nll.push_back(nodes[i].nll);
+                out_top1_lp.push_back(nodes[i].top1_lp);
+                out_id.push_back(i);
             }
         }
     }
@@ -1897,7 +1981,7 @@ struct drafter_t {
             }
         }
         trim_heap();
-        for (int i : batch) if (nodes[i].slot < 0) nodes[i].evicted = true;
+        for (int i : batch) if (nodes[i].slot < 0) nodes[i].evicted = nodes[i].no_slot = true;
     }
 
     // free the states of expanded nodes with no pending children, then, if the pool still cannot
@@ -1946,6 +2030,95 @@ static void accepted_path(const std::vector<int32_t> & tokens, const std::vector
     }
     bonus = greedy[cur];
 }
+
+// --accept-ratio: where the walk down the tree stopped short of the target's greedy token, and how
+// close the tree's best child was to it (p_child / p_greedy = exp(logit difference))
+struct near_t {
+    static constexpr int B = 7;
+    static constexpr double edge[B] = {0.99, 0.95, 0.9, 0.8, 0.5, 0.2, 0.0};
+    long leaf = 0, miss[B] = {}, relaxed = 0;
+    double relaxed_nats = 0;
+    // stops at a node with no children, by how the accepted path got there
+    long leaf_root = 0;        // no tree under the root at all
+    long leaf_evaluated = 0;   // the draft evaluated the node but kept no child of it
+    long leaf_main = 0;        // every accepted edge was the draft's top-1: the tree just ended here
+    long leaf_last_off = 0;    // the last edge was not the draft's top-1: wrong one level up, a sibling saved it
+    long leaf_earlier_off = 0; // the last edge was top-1, an earlier one was not
+    long main_len[4] = {};     // leaf_main by accepted length: <8, 8-15, 16-31, >=32
+    long main_len_sum = 0, off_len_sum = 0;
+    long eval[2][2] = {};      // leaf_evaluated by [path left the top-1 line][draft's top-1 here == target's greedy]
+};
+
+// accepted_path, except that a node without its greedy child continues through its most likely
+// child when that child's probability is at least ratio times the greedy token's (ratio >= 1: never)
+static void relaxed_path(const std::vector<int32_t> & tokens, const std::vector<int> & parents, const std::vector<int32_t> & greedy,
+                         int root, const std::vector<float> & full, const std::vector<int> & full_row, size_t V, double ratio,
+                         const std::vector<int32_t> & top1, std::vector<int> & path, int32_t & bonus, near_t & near) {
+    std::unordered_map<int, std::unordered_map<int32_t, int>> children;
+    for (int i = root + 1; i < (int) parents.size(); ++i) children[parents[i]][tokens[i]] = i;
+    path.clear();
+    int cur = root;
+    while (true) {
+        auto it = children.find(cur);
+        if (it == children.end()) {
+            near.leaf++;
+            if (path.empty()) near.leaf_root++;
+            else if (top1[cur] >= 0) {
+                near.leaf_evaluated++;
+                bool any_off = false;
+                for (int n : path) any_off |= top1[parents[n]] != tokens[n];
+                near.eval[any_off][top1[cur] == greedy[cur]]++;
+            }
+            else {
+                bool any_off = false;
+                for (int n : path) any_off |= top1[parents[n]] != tokens[n];
+                const int L = (int) path.size();
+                if (!any_off) {
+                    near.leaf_main++;
+                    near.main_len_sum += L;
+                    near.main_len[L < 8 ? 0 : L < 16 ? 1 : L < 32 ? 2 : 3]++;
+                } else {
+                    near.off_len_sum += L;
+                    if (top1[parents[cur]] != tokens[cur]) near.leaf_last_off++;
+                    else near.leaf_earlier_off++;
+                }
+            }
+            break;
+        }
+        auto jt = it->second.find(greedy[cur]);
+        if (jt != it->second.end()) { cur = jt->second; path.push_back(cur); continue; }
+        const float * l = full.data() + (size_t) full_row[cur] * V;
+        int best = -1;
+        float best_l = -INFINITY;
+        for (const auto & kv : it->second) {
+            if (l[kv.first] > best_l || (l[kv.first] == best_l && kv.second < best)) { best_l = l[kv.first]; best = kv.second; }
+        }
+        const double nats = l[greedy[cur]] - best_l, q = exp(-nats);
+        int b = 0;
+        while (b < near_t::B - 1 && q < near_t::edge[b]) ++b;
+        near.miss[b]++;
+        if (ratio >= 1 || q < ratio) break;
+        near.relaxed++;
+        near.relaxed_nats += nats;
+        cur = best;
+        path.push_back(cur);
+    }
+    bonus = greedy[cur];
+}
+
+// --tree-survey: is the draft's probability calibrated against the target, and why do trees end?
+struct survey_t {
+    static constexpr int B = 10;
+    static constexpr double edge[B + 1] = {0, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 0.85, 0.95, 1.0};
+    static int bin(double q) { int b = 0; while (b < B - 1 && q >= edge[b + 1]) ++b; return b; }
+    long reach_n[B] = {}, reach_hit[B] = {};     // tree nodes by predicted reach; hit: on the accepted path
+    double reach_q[B] = {};
+    long conf_n[2][B] = {}, conf_hit[2][B] = {}; // expanded nodes by top-1 prob, [all, reached by the target]
+    double conf_q[2][B] = {};
+    long end[4][2] = {};                         // steps by [tree end reason][path had no draft error]
+    double expected = 0, clean_q = 0;
+    long actual = 0, clean = 0, steps = 0;
+};
 
 // the Qwen3.8 template's default rendering (reasoning_effort xhigh); the draft's LoRA is healed on
 // prompts rendered this way
@@ -2012,10 +2185,14 @@ struct args_t {
     // q8_0 suits A (long rows); B's rows are only rank wide, where q8_0's vector kernel idles most threads
     std::string lora_type_a = "keep", lora_type_b = "f16";
     double min_gain = 0.0;
+    bool tree_survey = false;
+    std::string dist_dump;
+    double accept_ratio = 0.0;     // > 0: measure near-tie misses; < 1: also accept them (not greedy decoding)
     int n_gen = 128, budget = 128, depth = 17, width = 8, pool = 16, topk = 16, n_ctx = 4096, chunk = 512, slots = 2;
     int resident = 0;              // --stream: target layers kept in VRAM (-1: as many as fit)
     int resident_margin = 192;     // MiB --resident auto leaves for compute buffers and CUDA graphs
     bool resident_head = false;    // --stream: target lm_head kept in VRAM
+    std::string draft_skip;         // comma-separated decoder layers the draft passes through
     bool residual = false;          // -m holds the streamed matrices as residuals over -md
     bool residual_head = false;     // and its lm_head too (llama-residual --head)
     bool check_serial = false;      // compare with this engine's own token-by-token greedy decoding
@@ -2058,6 +2235,12 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "--resident-margin") a.resident_margin = std::stoi(next());
         else if (s == "--resident-head") a.resident_head = true;
         else if (s == "--min-gain")     a.min_gain = std::stod(next());
+        else if (s == "--accept-ratio") a.accept_ratio = std::stod(next());
+        else if (s == "--tree-survey")  a.tree_survey = true;
+        else if (s == "--dist-dump")    a.dist_dump = next();
+        else if (s == "--draft-temp")   g_draft_temp = std::stof(next());
+        else if (s == "--draft-skip")   a.draft_skip = next();
+        else if (s == "--draft-temp-tie") g_draft_temp_tie = std::stof(next());
         else if (s == "-c")             a.n_ctx = std::stoi(next());
         else if (s == "--stream")       a.stream = true;
         else if (s == "--residual")     a.residual = true;
@@ -2224,6 +2407,21 @@ int main(int argc, char ** argv) {
         draft.hp.recr.push_back(false);  // the MTP block is an attention layer
     }
     net_t & dnet = self_draft ? target : draft;
+    if (!args.draft_skip.empty()) {
+        if (self_draft || !args.stream) DIE("--draft-skip needs -md and --stream");
+        g_draft_skip.assign(dnet.hp.n_layer, 0);
+        int n_skip = 0;
+        for (const char * q = args.draft_skip.c_str(); *q; ) {
+            char * e = nullptr;
+            const long il = strtol(q, &e, 10);
+            if (e == q || il < 0 || il >= dnet.hp.n_layer || (*e && *e != ',')) DIE("--draft-skip: bad layer list");
+            n_skip += !g_draft_skip[il];
+            g_draft_skip[il] = 1;
+            q = *e ? e + 1 : e;
+        }
+        g_skip_net = &dnet;
+        fprintf(stderr, "draft: skipping %d of %d decoder layers (%s)\n", n_skip, dnet.hp.n_layer, args.draft_skip.c_str());
+    }
     if (args.residual) {
         if (self_draft || !args.lora.empty()) DIE("--residual needs -md (the residual's base) and no --lora");
         std::unordered_map<std::string, ggml_tensor *> by_name;
@@ -2342,10 +2540,18 @@ int main(int argc, char ** argv) {
                     budget / 1048576.0);
         }
         if (!args.kl_base.empty()) streamer->n_full = 512;
+        else if (args.accept_ratio > 0 || !args.dist_dump.empty()) streamer->n_full = std::max(args.chunk, args.budget + args.depth + 2);  // prefill rows too
         if (args.residual_head) streamer->head_base = draft.m().output;
         streamer->init(gpu_dev, args.slots, std::max(args.chunk, args.budget + args.depth + 2), args.resident, budget);
         tgt.streamer = streamer.get();
     }
+    if (args.accept_ratio > 0 && !streamer) DIE("--accept-ratio needs --stream");
+    if (!args.dist_dump.empty()) {
+        if (!streamer) DIE("--dist-dump needs --stream");
+        g_dist = fopen(args.dist_dump.c_str(), "w");
+        if (!g_dist) DIE("cannot write %s", args.dist_dump.c_str());
+    }
+    std::string dist_name;
     if (!args.kl_base.empty()) {
         if (!streamer) DIE("--kl-base needs --stream");
         kl_eval(tgt, *streamer, mem, vocab, args.kl_base, args.kl_chunks);
@@ -2383,6 +2589,29 @@ int main(int argc, char ** argv) {
         double t_prefill = 0, t_gen = 0, t_draft = 0, t_target = 0, spec_len = 0;
         int steps = 0;
         long accepted = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0, n_path_hit = 0, n_leaf = 0;
+    };
+    near_t near;
+    survey_t sv;
+    // --dist-dump: lm_head rows as floats, cached by token
+    std::unordered_map<int32_t, std::vector<float>> res_rows, base_rows;
+    auto head_row = [&](bool res, int32_t t) -> const std::vector<float> & {
+        auto & cache = res ? res_rows : base_rows;
+        auto it = cache.find(t);
+        if (it != cache.end()) return it->second;
+        const ggml_tensor * W = res ? target.m().output : draft.m().output;
+        const auto * tr = ggml_get_type_traits(W->type);
+        if (!tr->to_float) DIE("--dist-dump: cannot dequantize the head's type");
+        std::vector<uint8_t> raw(W->nb[1]);
+        if (res) memcpy(raw.data(), (const char *) W->data + (size_t) t * W->nb[1], W->nb[1]);
+        else ggml_backend_tensor_get(W, raw.data(), (size_t) t * W->nb[1], W->nb[1]);
+        std::vector<float> y(W->ne[0]);
+        tr->to_float(raw.data(), y.data(), W->ne[0]);
+        return cache[t] = std::move(y);
+    };
+    auto dot = [](const std::vector<float> & a, const float * b) {
+        double z = 0;
+        for (size_t i = 0; i < a.size(); ++i) z += (double) a[i] * b[i];
+        return z;
     };
     auto generate = [&](const std::vector<llama_token> & prompt) {
         gen_t g;
@@ -2432,7 +2661,109 @@ int main(int argc, char ** argv) {
             const size_t chain_len = chain.size();
             std::vector<int> path;
             int32_t bonus;
-            accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
+            if (args.accept_ratio > 0) {
+                relaxed_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, tgt.full, tgt.full_row,
+                             ggml_nelements(streamer->lg0), args.accept_ratio, top1, path, bonus, near);
+            } else {
+                accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
+            }
+            if (g_dist) {
+                // the draft's and target's next-token distributions at each position the target
+                // really visited and the draft expanded. The KL and TV group tokens outside the
+                // draft's top-k into one bucket, so both are lower bounds
+                const size_t V = ggml_nelements(streamer->lg0);
+                std::vector<int> on = {(int) chain_len - 1};
+                on.insert(on.end(), path.begin(), path.end());
+                std::vector<double> p(V);
+                std::vector<int> order(V);
+                for (size_t k = 0; k < on.size(); ++k) {
+                    const int i = on[k];
+                    const dnode_t & nd = drf.nodes[drf.out_id[i]];
+                    if (nd.dist_ids.empty()) continue;
+                    const float * l = tgt.full.data() + (size_t) tgt.full_row[i] * V;
+                    const float mx = *std::max_element(l, l + V);
+                    double z = 0;
+                    for (size_t t = 0; t < V; ++t) z += p[t] = exp((double) l[t] - mx);
+                    for (size_t t = 0; t < V; ++t) p[t] /= z;
+                    std::iota(order.begin(), order.end(), 0);
+                    std::partial_sort(order.begin(), order.begin() + 8, order.end(), [&](int a, int b) { return p[a] > p[b]; });
+                    std::vector<std::pair<float, int32_t>> d;
+                    for (size_t j = 0; j < nd.dist_ids.size(); ++j) if (std::isfinite(nd.dist_lp[j])) d.push_back({nd.dist_lp[j], nd.dist_ids[j]});
+                    std::sort(d.begin(), d.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                    double kl = 0, tv = 0, ps = 0, qs = 0, q_greedy = -1;
+                    int rank = -1;
+                    for (size_t j = 0; j < d.size(); ++j) {
+                        const double q = exp((double) d[j].first), pt = p[d[j].second];
+                        ps += pt; qs += q;
+                        tv += fabs(pt - q);
+                        if (pt > 0) kl += pt * log(pt / q);
+                        if (d[j].second == greedy[i]) { rank = (int) j; q_greedy = q; }
+                    }
+                    const double pr = std::max(0.0, 1.0 - ps), qr = std::max(1e-12, 1.0 - qs);
+                    tv = 0.5 * (tv + fabs(pr - qr));
+                    if (pr > 0) kl += pr * log(pr / qr);
+                    nlohmann::json tt = nlohmann::json::array(), dd = nlohmann::json::array();
+                    for (int j = 0; j < 8; ++j) tt.push_back({order[j], piece(vocab, order[j]), p[order[j]]});
+                    for (size_t j = 0; j < std::min<size_t>(8, d.size()); ++j) dd.push_back({d[j].second, piece(vocab, d[j].second), exp((double) d[j].first), p[d[j].second]});
+                    // each contender's logit from the four combinations of hidden state and head:
+                    // draft logit + res*h_draft is the head-only rescore; base*h_target is the target's
+                    // hidden state through the draft's head; base + res on h_target must equal the target
+                    nlohmann::json cands = nlohmann::json::array();
+                    double head_err = 0;
+                    const float * ht = vh.data() + (size_t) i * E;
+                    for (const auto & dj : d) {
+                        const auto & wr = head_row(true, dj.second);
+                        const auto & wb = head_row(false, dj.second);
+                        const double res_d = dot(wr, nd.dist_h.data()), res_t = dot(wr, ht), base_t = dot(wb, ht), base_d = dot(wb, nd.dist_h.data());
+                        head_err = std::max(head_err, fabs(base_t + res_t - (double) l[dj.second]));
+                        cands.push_back({dj.second, dj.first, base_d, res_d, base_t, res_t, l[dj.second]});
+                    }
+                    const nlohmann::json rec = {{"name", dist_name}, {"step", g.steps}, {"depth", k}, {"idx", out.size() - 1 + k}, {"c", cands}, {"head_err", head_err},
+                                                {"greedy", greedy[i]}, {"draft_rank", rank}, {"q_greedy", q_greedy}, {"kl", kl}, {"tv", tv},
+                                                {"reach", exp(-(double) drf.out_nll[i])}, {"stop", k + 1 == on.size()}, {"target", tt}, {"draft", dd}};
+                    fprintf(g_dist, "%s\n", rec.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
+                }
+                // why acceptance ended here: the node it stopped at, and where the target's next
+                // token stood among the candidates when the tree ended
+                const int stop = path.empty() ? (int) chain_len - 1 : path.back();
+                const int sid = drf.out_id[stop];
+                const dnode_t & sn = drf.nodes[sid];
+                const int32_t want = greedy[stop];
+                int rank = -1;
+                double q_raw = -1, q_sharp = -1, cand_reach = -1;
+                long pops = -1;
+                if (!sn.dist_ids.empty()) {
+                    std::vector<float> sl = sn.dist_lp;
+                    if (g_draft_temp != 1.0f || g_draft_temp_tie >= 0) sharpen_top_lp(sl, (int) sl.size(), g_draft_temp);
+                    for (size_t j = 0; j < sn.dist_ids.size(); ++j) {
+                        if (sn.dist_ids[j] != want || !std::isfinite(sn.dist_lp[j])) continue;
+                        rank = 0;
+                        for (float x : sn.dist_lp) rank += std::isfinite(x) && x > sn.dist_lp[j];
+                        q_raw = exp((double) sn.dist_lp[j]);
+                        q_sharp = exp((double) sl[j]);
+                        const float cn = sn.nll - sl[j];
+                        cand_reach = exp(-(double) cn);
+                        pops = 1;
+                        for (const cand_t & h : drf.heap) pops += h.nll < cn;
+                    }
+                }
+                bool made = false, any_off = false;
+                for (const dnode_t & x : drf.nodes) made |= &x != &sn && x.parent == sid && x.token == want;
+                for (int n : path) any_off |= top1[tree_par[n]] != tree_tok[n];
+                float best_left = INFINITY;
+                bool in_heap = false;
+                for (const cand_t & h : drf.heap) {
+                    best_left = std::min(best_left, h.nll);
+                    in_heap |= h.parent == sid && h.token == want;
+                }
+                const nlohmann::json st = {{"kind", "stop"}, {"name", dist_name}, {"step", g.steps}, {"accepted", path.size()},
+                    {"reach", exp(-(double) sn.nll)}, {"expanded", !sn.dist_ids.empty()}, {"evicted", sn.evicted},
+                    {"parent_evicted", !path.empty() && drf.nodes[sn.parent].evicted}, {"eos", drf.eos.count(sn.token) > 0},
+                    {"end_reason", drf.end_reason}, {"tree", tree_tok.size() - chain_len}, {"want", want}, {"want_piece", piece(vocab, want)},
+                    {"top1", sn.top1}, {"rank", rank}, {"q_raw", q_raw}, {"q_sharp", q_sharp}, {"cand_reach", cand_reach}, {"pops", pops},
+                    {"made", made}, {"any_off", any_off}, {"no_slot", sn.no_slot}, {"in_heap", in_heap}, {"best_left", std::isfinite(best_left) ? exp(-(double) best_left) : 0.0}};
+                fprintf(g_dist, "%s\n", st.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
+            }
             for (size_t i = 0; i < top1.size(); ++i) {
                 if (top1[i] >= 0) { g.n_expanded++; g.n_agree += top1[i] == greedy[i]; }
             }
@@ -2449,6 +2780,34 @@ int main(int argc, char ** argv) {
                 g.n_path_hit += spath == path;
                 g.n_leaf += top1[cur] < 0;
                 g.spec_len += (double) spath.size();
+            }
+            if (args.tree_survey) {
+                const int root = (int) chain_len - 1;
+                std::vector<char> on(tree_tok.size(), 0);
+                on[root] = 1;
+                for (int i : path) on[i] = 1;
+                for (size_t i = chain_len; i < tree_tok.size(); ++i) {
+                    const double q = exp(-drf.out_nll[i]);
+                    const int k = survey_t::bin(q);
+                    sv.reach_n[k]++; sv.reach_q[k] += q; sv.reach_hit[k] += on[i];
+                    sv.expected += q;
+                }
+                for (size_t i = root; i < tree_tok.size(); ++i) {
+                    if (top1[i] < 0) continue;
+                    const double c = exp(drf.out_top1_lp[i]);
+                    const int k = survey_t::bin(c);
+                    const bool right = top1[i] == greedy[i];
+                    sv.conf_n[0][k]++; sv.conf_q[0][k] += c; sv.conf_hit[0][k] += right;
+                    if (on[i]) { sv.conf_n[1][k]++; sv.conf_q[1][k] += c; sv.conf_hit[1][k] += right; }
+                }
+                bool clean = true;
+                for (int n : path) clean &= top1[tree_par[n]] == tree_tok[n];
+                const int stop = path.empty() ? root : path.back();
+                if (top1[stop] >= 0 && top1[stop] != greedy[stop]) clean = false;
+                sv.end[drf.end_reason][clean]++;
+                if (clean) { sv.clean++; sv.clean_q += exp(-drf.out_nll[stop]); }
+                sv.actual += (long) path.size();
+                sv.steps++;
             }
             prefix_len += (int) chain.size();
             chain.clear();
@@ -2499,7 +2858,15 @@ int main(int argc, char ** argv) {
             const bool chat = j.value("chat", true);
             const std::string name = j.value("name", std::to_string(n));
             std::vector<llama_token> pr = tokenize(vocab, chat ? chat_text(j.at("prompt").get<std::string>()) : j.at("prompt").get<std::string>(), !chat);
+            dist_name = name;
             const gen_t g = generate(pr);
+            if (g_dist) {
+                nlohmann::json pieces = nlohmann::json::array();
+                for (int32_t t : g.out) pieces.push_back(piece(vocab, t));
+                const nlohmann::json rec = {{"name", name}, {"output", g.out}, {"pieces", pieces}};
+                fprintf(g_dist, "%s\n", rec.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
+                fflush(g_dist);
+            }
             const double tps = g.out.size() / g.t_gen;
             printf("bench %-16s %4zu prompt, %4zu tok in %6.2f s: %6.2f tok/s, %3d steps, %5.2f acc/step, draft %4.0f ms, target %4.0f ms, agree %.3f\n",
                    name.c_str(), pr.size(), g.out.size(), g.t_gen, tps, g.steps, g.steps ? (double) g.accepted / g.steps : 0.0,
@@ -2518,6 +2885,33 @@ int main(int argc, char ** argv) {
                n, tok, t_gen, tok / t_gen, n ? sum_tps / n : 0.0, steps ? (double) acc / steps : 0.0, steps,
                steps ? t_draft / steps * 1e3 : 0.0, steps ? (double) fwd / steps : 0.0, fwd ? t_fwd / fwd * 1e3 : 0.0,
                steps ? t_target / steps * 1e3 : 0.0, n_exp ? (double) n_agr / n_exp : 0.0, guess ? (double) guess_top1 / guess : 0.0, steps ? (double) orphans / steps : 0.0);
+        if (args.tree_survey) {
+            printf("survey expected accepted/step %.3f (sum of predicted reach), actual %.3f; clean stops %ld, mean predicted reach at the stop %.3f\n",
+                   sv.steps ? sv.expected / sv.steps : 0.0, sv.steps ? (double) sv.actual / sv.steps : 0.0, sv.clean, sv.clean ? sv.clean_q / sv.clean : 0.0);
+            static const char * why[4] = {"depth", "min_gain", "budget", "drained"};
+            for (int r = 0; r < 4; ++r) printf("survey end %-8s clean %ld, after a draft error %ld\n", why[r], sv.end[r][1], sv.end[r][0]);
+            for (int k = 0; k < survey_t::B; ++k) {
+                printf("survey reach [%.2f,%.2f) nodes %ld predicted %.4f actual %.4f\n", survey_t::edge[k], survey_t::edge[k + 1], sv.reach_n[k],
+                       sv.reach_n[k] ? sv.reach_q[k] / sv.reach_n[k] : 0.0, sv.reach_n[k] ? (double) sv.reach_hit[k] / sv.reach_n[k] : 0.0);
+            }
+            for (int a = 0; a < 2; ++a) for (int k = 0; k < survey_t::B; ++k) {
+                printf("survey top1 %s [%.2f,%.2f) nodes %ld confidence %.4f accuracy %.4f\n", a ? "reached" : "all", survey_t::edge[k], survey_t::edge[k + 1],
+                       sv.conf_n[a][k], sv.conf_n[a][k] ? sv.conf_q[a][k] / sv.conf_n[a][k] : 0.0, sv.conf_n[a][k] ? (double) sv.conf_hit[a][k] / sv.conf_n[a][k] : 0.0);
+            }
+        }
+        if (args.accept_ratio > 0) {
+            printf("bench ties: ratio %.3f; stops at a leaf %ld; misses by best child / greedy:", args.accept_ratio, near.leaf);
+            for (int i = 0; i < near_t::B; ++i) printf(" >=%.2f:%ld", near_t::edge[i], near.miss[i]);
+            printf("; relaxed accepts %ld (%.2f per 100 tokens, mean %.4f nats)\n", near.relaxed, tok ? 100.0 * near.relaxed / tok : 0.0,
+                   near.relaxed ? near.relaxed_nats / near.relaxed : 0.0);
+            printf("bench evaluated-no-child: on top-1 path: draft right %ld, wrong %ld; off top-1 path: draft right %ld, wrong %ld\n",
+                   near.eval[0][1], near.eval[0][0], near.eval[1][1], near.eval[1][0]);
+            printf("bench leaves: root %ld, evaluated-no-child %ld, main top-1 path %ld (mean len %.1f; <8:%ld 8-15:%ld 16-31:%ld >=32:%ld), "
+                   "last edge off top-1 %ld, earlier edge off top-1 %ld (off-path mean len %.1f)\n",
+                   near.leaf_root, near.leaf_evaluated, near.leaf_main, near.leaf_main ? (double) near.main_len_sum / near.leaf_main : 0.0,
+                   near.main_len[0], near.main_len[1], near.main_len[2], near.main_len[3], near.leaf_last_off, near.leaf_earlier_off,
+                   near.leaf_last_off + near.leaf_earlier_off ? (double) near.off_len_sum / (near.leaf_last_off + near.leaf_earlier_off) : 0.0);
+        }
         return 0;
     }
 
