@@ -207,6 +207,125 @@ struct lora_t {
     }
 };
 
+// --temp T: sampled decoding by Gumbel-max. The target emits argmax(l + T g) = argmax(l/T + g), an exact sample
+// from softmax(l/T) as long as g (Gumbel per position and token) is independent of the logits at its position;
+// here g depends only on (seed, position, token), and the logits at a position only on the noise at earlier ones.
+// The draft adds the same T g, so its tree ranks children by softmax((l_d + T g) / --draft-temp): it knows which
+// way the noise pushes, and verification stays the greedy walk of T = 0
+// (research/2026-11-26-noise-aware-sampled-drafting.md)
+static inline uint64_t mix64(uint64_t x) {
+    x ^= x >> 30; x *= 0xbf58476d1ce4e5b9ULL; x ^= x >> 27; x *= 0x94d049bb133111ebULL; x ^= x >> 31;
+    return x;
+}
+
+struct noise_t {
+    static constexpr int R = 128;             // positions held at once, a ring by position
+    // --top-k / --top-p (candidate mode, top_k > 0): the heads return their top-k logits and the noise is added
+    // on the host to the kept ones only (the draft keeps a VRAM table for its MTP guesses alone, which take the noised
+    // argmax without a mask); --draft-top-k / --draft-top-p: the draft's own mask
+    int top_k = 0, dtop_k = 0;
+    float top_p = 1.0f, dtop_p = 1.0f;
+    bool cand() const { return T > 0 && top_k > 0; }
+    // --draft-blind: the draft ranks by its own softmax(l/T) over its kept set, ignoring the noise (and the MTP
+    // guesses take its plain argmax), as a draft for standard speculative sampling would; the target is unchanged
+    bool blind = false;
+    float T = 0.0f;
+    uint64_t seed = 0;
+    int V = 0;
+    long n_rows = 0;
+    double t_fill = 0;
+
+    void init(float T_, uint64_t seed_, int V_) { T = T_; seed = seed_; V = V_; }
+    // T g for (pos, tok): g = -log(E), E = -log(u), u uniform in (0, 1) from 53 hashed bits; E from 1 - u
+    // when u > 1/2, where float u would round the large-g tail
+    float at(int64_t pos, int64_t tok) const {
+        const uint64_t k = mix64(mix64(seed ^ ((uint64_t) pos * 0x9E3779B97F4A7C15ULL)) ^ (uint64_t) tok) >> 11;
+        const double u = ((double) k + 0.5) * 0x1p-53;
+        const float E = k < (1ULL << 52) ? -logf((float) u) : -log1pf(-(float) (((double) ((1ULL << 53) - k) - 0.5) * 0x1p-53));
+        return -T * logf(E);
+    }
+};
+static noise_t g_noise;
+
+// a row's candidates (logit, token), any order, to its kept set, sorted by logit: the k largest, then the smallest
+// prefix of those holding p of softmax(l/T) over them (the HF / vLLM order: temperature, top-k, top-p)
+static void keep_set(std::vector<std::pair<float, int32_t>> & c, int k, float p, float T) {
+    std::sort(c.begin(), c.end(), std::greater<>());
+    if ((int) c.size() > k) c.resize(k);
+    if (p >= 1.0f || c.empty()) return;
+    double z = 0, cum = 0;
+    for (const auto & x : c) z += exp((double) (x.first - c[0].first) / T);
+    size_t n = 0;
+    for (; n < c.size() && cum < p * z; ++n) cum += exp((double) (c[n].first - c[0].first) / T);
+    c.resize(std::max<size_t>(n, 1));
+}
+
+// the sample: argmax over the kept set of l + T g at position pos
+static int32_t sample_kept(const std::vector<std::pair<float, int32_t>> & c, int64_t pos) {
+    int32_t best = c[0].second;
+    float bs = -INFINITY;
+    for (const auto & [l, t] : c) {
+        const float v = l + g_noise.at(pos, t);
+        if (v > bs) { bs = v; best = t; }
+    }
+    return best;
+}
+
+// one net's copy of the noise in VRAM, [n, R] f32, row j of a column for token order[j] (the draft's cut head)
+struct noise_tab_t {
+    ggml_context *        ctx = nullptr;
+    ggml_backend_buffer_t buf = nullptr;
+    ggml_tensor *         tab = nullptr;
+    std::vector<int32_t>  order;
+    std::vector<int64_t>  dev_pos;
+    std::vector<float>    tmp;
+
+    void init(int n, const std::vector<int32_t> & order_, ggml_backend_buffer_type_t buft) {
+        order = order_;
+        ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+        ctx = ggml_init(ip);
+        tab = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, noise_t::R);
+        buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) DIE("--temp: cannot allocate the noise table");
+        dev_pos.assign(noise_t::R, -1);
+    }
+    // each position's column, uploaded if stale; all of them must fit in the ring together. Rows more than R - 1
+    // behind the newest are clamped to the window's start: they are padding (a level's dummy rows at position 0)
+    // or rows whose argmax is not used (a prefill's earlier rows, kept for their hidden states)
+    std::vector<int32_t> slots(std::vector<int64_t> pos) {
+        int64_t mx = 0;
+        for (int64_t p : pos) mx = std::max(mx, p);
+        for (int64_t & p : pos) p = std::max(p, mx - (noise_t::R - 1));
+        const int n = (int) tab->ne[0];
+        std::vector<int32_t> s(pos.size());
+        for (size_t i = 0; i < pos.size(); ++i) {
+            const int slot = (int) (pos[i] % noise_t::R);
+            if (dev_pos[slot] != pos[i]) {
+                const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                tmp.resize(n);
+                const int64_t p = pos[i];
+                const int nt = 8;
+                std::vector<std::thread> th;
+                for (int k = 0; k < nt; ++k) {
+                    th.emplace_back([&, k]() {
+                        for (int j = (int) ((int64_t) n * k / nt); j < (int) ((int64_t) n * (k + 1) / nt); ++j) {
+                            tmp[j] = g_noise.at(p, order.empty() ? j : order[j]);
+                        }
+                    });
+                }
+                for (auto & t : th) t.join();
+                ggml_backend_tensor_set(tab, tmp.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
+                dev_pos[slot] = pos[i];
+                g_noise.n_rows++;
+                g_noise.t_fill += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
+            }
+            s[i] = slot;
+        }
+        for (size_t i = 0; i < pos.size(); ++i) if (dev_pos[s[i]] != pos[i]) DIE("--temp: one forward spans more than %d positions", noise_t::R);
+        return s;
+    }
+};
+
 struct net_t {
     llama_model *        lm   = nullptr;
     lora_t *             lora = nullptr;
@@ -219,6 +338,8 @@ struct net_t {
     // adds the base net's own (the draft's weights, already in VRAM)
     const net_t * base = nullptr;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> base_w;
+
+    noise_tab_t * noise = nullptr;           // --temp
 
     ggml_tensor * delta(ggml_context * ctx, ggml_tensor * y, const lora_t::ab_t & w, ggml_tensor * ax) const {
         return ggml_add(ctx, y, ggml_mul_mat(ctx, w.b, ax));
@@ -577,6 +698,7 @@ static std::vector<char> g_draft_skip;
 static float g_draft_temp = 1.0f;
 static float g_draft_temp_tie = -1.0f;   // --draft-temp-tie: temperature when the top two tie (<0: same as --draft-temp)
 static FILE * g_dist = nullptr;   // --dist-dump: keeps each row's unsharpened top-k
+static FILE * g_dist_h = nullptr; // --dist-dump: <path>.h.bin, per record the draft's then the target's normed hidden state (f32)
 static void sharpen_top_lp(std::vector<float> & lp, int topk, float T) {
     for (size_t r = 0; r + topk <= lp.size(); r += topk) {
         float * l = lp.data() + r;
@@ -909,6 +1031,26 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
     in.tree     = input(ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, n));
     in.conv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
     in.rows     = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, nr));
+    // --temp: noise columns for each row's next position, and the MTP guesses' (+2, +3)
+    std::vector<int32_t> nslot;
+    ggml_tensor * nidx = nullptr, * nidx2 = nullptr, * nidx3 = nullptr;
+    int n_n2 = 0, n_n3 = 0;
+    if (net.noise) {
+        std::vector<int64_t> np;
+        for (int r = 0; r < nr; ++r) np.push_back(b.pos[b.rows[r]] + 1);
+        if (!b.mtp_cell.empty()) {
+            n_n2 = (int) b.mtp_cell.size();
+            for (int r = 0; r < nr; ++r) for (int j = 0; j < b.mtp_k; ++j) np.push_back(b.pos[b.rows[r]] + 2);
+            if (!b.mtp_cell2.empty()) { n_n3 = nr; for (int r = 0; r < nr; ++r) np.push_back(b.pos[b.rows[r]] + 3); }
+        }
+        nslot = net.noise->slots(np);
+        nidx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, (int64_t) nslot.size()));
+        if (n_n2) nidx2 = ggml_view_1d(c, nidx, n_n2, (size_t) nr * sizeof(int32_t));
+        if (n_n3) nidx3 = ggml_view_1d(c, nidx, n_n3, (size_t) (nr + n_n2) * sizeof(int32_t));
+    }
+    auto noised = [&](ggml_tensor * lg, ggml_tensor * idx) {
+        return idx ? ggml_add(c, lg, ggml_get_rows(c, net.noise->tab, idx)) : lg;
+    };
     if (sh.n_src > 0) {
         in.src_conv = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 3 * sh.n_src));
     }
@@ -929,19 +1071,33 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
 
     std::vector<ggml_tensor *> outs;
     ggml_tensor * top_ids = nullptr, * top_lp = nullptr, * probs = nullptr;
+    ggml_tensor * mtp_src = nullptr;   // what the MTP block's token is the argmax / top-k of
     if (b.topk == 0) {
         for (int r0 = 0; r0 < nr; r0 += HEAD_CHUNK) {
             const int rn = std::min(HEAD_CHUNK, nr - r0);
             ggml_tensor * xr = ggml_view_2d(c, x, hp.n_embd, rn, x->nb[1], r0 * x->nb[1]);
-            ggml_tensor * am = net.tok_of(c, ggml_argmax(c, net.mm(c, M.output, net.out(), xr)));
+            ggml_tensor * am = net.tok_of(c, ggml_argmax(c, noised(net.mm(c, M.output, net.out(), xr),
+                                                                   nidx ? ggml_view_1d(c, nidx, rn, (size_t) r0 * sizeof(int32_t)) : nullptr)));
             ggml_set_output(am);
             ggml_build_forward_expand(gf, am);
             outs.push_back(am);
         }
     } else {
-        probs = ggml_soft_max(c, net.mm(c, M.output, net.out(), x));                   // [V, nr]
-        top_ids = ggml_top_k(c, probs, b.topk);                                         // [k, nr]
-        top_lp  = ggml_log(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, probs->ne[0], nr), top_ids));
+        if (g_noise.cand()) {
+            // raw logits of the top candidates; the mask, noise and ranking are applied on the host. `probs`
+            // stands in for the MTP block's argmax / top-k only, for which logits do as well
+            probs   = net.mm(c, M.output, net.out(), x);                                   // [V, nr] logits
+            top_ids = ggml_top_k(c, probs, std::max(b.topk, g_noise.dtop_k));
+            top_lp  = ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, probs->ne[0], nr), top_ids);
+            // the MTP block is given the noised argmax over the whole (cut) vocab: no mask, it is only a guess
+            mtp_src = noised(probs, nidx ? ggml_view_1d(c, nidx, nr, 0) : nullptr);
+        } else {
+            probs = ggml_soft_max(c, noised(net.mm(c, M.output, net.out(), x),
+                                            nidx ? ggml_view_1d(c, nidx, nr, 0) : nullptr));      // [V, nr]
+            top_ids = ggml_top_k(c, probs, b.topk);                                     // [k, nr]
+            top_lp  = ggml_log(c, ggml_get_rows(c, ggml_reshape_3d(c, probs, 1, probs->ne[0], nr), top_ids));
+        }
+        if (!mtp_src) mtp_src = probs;
         ggml_set_output(top_ids);
         ggml_set_output(top_lp);
         ggml_build_forward_expand(gf, top_ids);
@@ -960,14 +1116,14 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         mi = mtp_inputs(c, mem, mpos, b.mtp_cell, b.mtp_prefix, b.mtp_visible);
         ggml_tensor * hx = x;
         if (K == 1) {
-            mtp_tok = net.tok_of(c, ggml_argmax(c, probs));                            // [nr]
+            mtp_tok = net.tok_of(c, ggml_argmax(c, mtp_src));                          // [nr]
         } else {
-            mtp_tok  = net.tok_of(c, ggml_reshape_1d(c, ggml_cont(c, ggml_top_k(c, probs, K)), K * nr));  // [K * nr], any order per row
+            mtp_tok  = net.tok_of(c, ggml_reshape_1d(c, ggml_cont(c, ggml_top_k(c, mtp_src, K)), K * nr));  // [K * nr], any order per row
             mtp_hidx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, K * nr));
             hx = ggml_get_rows(c, x, mtp_hidx);
         }
         ggml_tensor * hm = mtp_block(c, gf, net, mem, hx, mtp_tok, mi.in, mi.sh);
-        mtp_guess = net.tok_of(c, ggml_argmax(c, net.mm(c, M.output, net.out(), hm)));
+        mtp_guess = net.tok_of(c, ggml_argmax(c, noised(net.mm(c, M.output, net.out(), hm), nidx2)));
         ggml_set_output(mtp_tok);
         ggml_set_output(mtp_guess);
         ggml_build_forward_expand(gf, mtp_guess);
@@ -978,7 +1134,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
             for (int r = 0; r < nr; ++r) mpos2[r] = b.pos[b.rows[r]] + 2;
             mi2 = mtp_inputs(c, mem, mpos2, b.mtp_cell2, b.mtp_prefix, b.mtp_visible2);
             ggml_tensor * hm2 = mtp_block(c, gf, net, mem, hm, mtp_guess, mi2.in, mi2.sh);
-            mtp_guess2 = net.tok_of(c, ggml_argmax(c, net.mm(c, M.output, net.out(), hm2)));
+            mtp_guess2 = net.tok_of(c, ggml_argmax(c, noised(net.mm(c, M.output, net.out(), hm2), nidx3)));
             ggml_set_output(mtp_guess2);
             ggml_build_forward_expand(gf, mtp_guess2);
         }
@@ -993,6 +1149,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
     if (mtp_tok) mtp_upload(mi);
     if (mtp_guess2) mtp_upload(mi2);
     if (mtp_hidx) upload(mtp_hidx, hidx);
+    if (nidx) upload(nidx, nslot);
     if (ggml_backend_sched_graph_compute(net.sched, gf) != GGML_STATUS_SUCCESS) DIE("compute failed");
 
     result_t r;
@@ -1002,10 +1159,41 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
             ggml_backend_tensor_get(outs[i], r.argmax.data() + i * HEAD_CHUNK, 0, ggml_nbytes(outs[i]));
         }
     } else {
-        r.top_ids.resize((size_t) b.topk * nr);
-        r.top_lp.resize((size_t) b.topk * nr);
-        ggml_backend_tensor_get(top_ids, r.top_ids.data(), 0, ggml_nbytes(top_ids));
-        ggml_backend_tensor_get(top_lp,  r.top_lp.data(),  0, ggml_nbytes(top_lp));
+        if (g_noise.cand()) {
+            // per row: the draft's kept set, ranked by l + T g, as log-probs over the kept set (b.topk of them)
+            const int KD = (int) top_ids->ne[0];
+            std::vector<int32_t> ci((size_t) KD * nr);
+            std::vector<float>   cv((size_t) KD * nr);
+            ggml_backend_tensor_get(top_ids, ci.data(), 0, ci.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(top_lp,  cv.data(), 0, cv.size() * sizeof(float));
+            r.top_ids.assign((size_t) b.topk * nr, 0);
+            r.top_lp.assign((size_t) b.topk * nr, -INFINITY);
+            std::vector<std::pair<float, int32_t>> cc;
+            std::vector<std::pair<float, int32_t>> sc;
+            for (int row = 0; row < nr; ++row) {
+                cc.clear();
+                for (int j = 0; j < KD; ++j) cc.push_back({cv[(size_t) row * KD + j], ci[(size_t) row * KD + j]});
+                keep_set(cc, g_noise.dtop_k, g_noise.dtop_p, g_noise.T);
+                const int64_t pos = b.pos[b.rows[row]] + 1;
+                sc.clear();
+                for (const auto & [l, idx] : cc) {
+                    sc.push_back({g_noise.blind ? l / g_noise.T : l + g_noise.at(pos, net.head ? net.head_tok[idx] : idx), idx});
+                }
+                std::sort(sc.begin(), sc.end(), std::greater<>());
+                double z = 0;
+                for (const auto & x : sc) z += exp((double) (x.first - sc[0].first));
+                const float lz = sc[0].first + (float) log(z);
+                for (int j = 0; j < std::min<int>(b.topk, (int) sc.size()); ++j) {
+                    r.top_ids[(size_t) row * b.topk + j] = sc[j].second;
+                    r.top_lp[(size_t) row * b.topk + j]  = sc[j].first - lz;
+                }
+            }
+        } else {
+            r.top_ids.resize((size_t) b.topk * nr);
+            r.top_lp.resize((size_t) b.topk * nr);
+            ggml_backend_tensor_get(top_ids, r.top_ids.data(), 0, ggml_nbytes(top_ids));
+            ggml_backend_tensor_get(top_lp,  r.top_lp.data(),  0, ggml_nbytes(top_lp));
+        }
         if (g_dist) {
             r.raw_lp = r.top_lp;
             r.h.resize((size_t) hp.n_embd * nr);
@@ -1060,7 +1248,8 @@ struct streamer_t {
     // persistent device tensors: activations, inputs, head outputs
     ggml_context * pctx = nullptr;
     ggml_backend_buffer_t pbuf = nullptr;
-    ggml_tensor *x[2], *xr, *pos, *kv_idx, *mask, *tree, *conv_idx, *out_conv_idx, *rows, *am, *val;
+    ggml_tensor *x[2], *xr, *pos, *kv_idx, *mask, *tree, *conv_idx, *out_conv_idx, *rows, *am, *val, *nidx;
+    ggml_tensor *cid = nullptr, *cval = nullptr;   // --top-k: each head chunk's top-k per row
 
     ggml_gallocr_t galloc = nullptr;
     std::vector<uint8_t> arena;
@@ -1180,6 +1369,11 @@ struct streamer_t {
         conv_idx     = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, 4 * n_max);
         out_conv_idx = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, 3);
         rows         = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_max);
+        nidx         = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, n_max);
+        if (g_noise.cand()) {
+            cid  = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, (int64_t) n_chunks * n_max * g_noise.top_k);
+            cval = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) n_chunks * n_max * g_noise.top_k);
+        }
         am           = ggml_new_tensor_1d(pctx, GGML_TYPE_I32, (int64_t) n_chunks * n_max);
         val          = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) n_chunks * n_max);
         lg0          = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, head_row0.back() + head.back()->ne[1]);
@@ -1239,6 +1433,11 @@ struct streamer_t {
             upload(conv_idx, h.conv_idx);
             upload(rows, h.rows);
             upload(out_conv_idx, h.out_conv_idx);
+            if (net.noise) {
+                std::vector<int64_t> np(nr);
+                for (int r = 0; r < nr; ++r) np[r] = b.pos[b.rows[r]] + 1;
+                upload(nidx, net.noise->slots(np));
+            }
             const auto * tt = ggml_get_type_traits(M.tok_embd->type);
             std::vector<float> e((size_t) hp.n_embd * n);
             for (int i = 0; i < n; ++i) {
@@ -1275,10 +1474,26 @@ struct streamer_t {
                                                     (size_t) head_row0[j] * head_base->nb[1]);
                     lg = ggml_add(c, lg, ggml_mul_mat(c, hb, xv));
                 }
-                ggml_tensor * a  = ggml_argmax(c, lg);                                      // [nr]
-                ggml_tensor * mx = ggml_get_rows(c, ggml_reshape_3d(c, lg, 1, w->ne[1], nr), ggml_reshape_2d(c, a, 1, nr));
-                ggml_build_forward_expand(gf, ggml_cpy(c, a, ggml_view_1d(c, am, nr, (size_t) j * n_max * sizeof(int32_t))));
-                ggml_build_forward_expand(gf, ggml_cpy(c, ggml_reshape_1d(c, mx, nr), ggml_view_1d(c, val, nr, (size_t) j * n_max * sizeof(float))));
+                ggml_tensor * lgn = lg;
+                if (net.noise) {
+                    ggml_tensor * tab = net.noise->tab;
+                    ggml_tensor * tj  = ggml_view_2d(c, tab, w->ne[1], tab->ne[1], tab->nb[1], (size_t) head_row0[j] * sizeof(float));
+                    lgn = ggml_add(c, lg, ggml_get_rows(c, tj, ggml_view_1d(c, nidx, nr, 0)));
+                }
+                if (cid) {
+                    const int K = g_noise.top_k;
+                    GGML_ASSERT(K <= w->ne[1]);
+                    ggml_tensor * ti = ggml_top_k(c, lg, K);                                // [K, nr], any order
+                    ggml_tensor * tv = ggml_get_rows(c, ggml_reshape_3d(c, lg, 1, w->ne[1], nr), ti);
+                    const size_t off = (size_t) j * n_max * K;
+                    ggml_build_forward_expand(gf, ggml_cpy(c, ti, ggml_view_2d(c, cid, K, nr, K * sizeof(int32_t), off * sizeof(int32_t))));
+                    ggml_build_forward_expand(gf, ggml_cpy(c, ggml_reshape_2d(c, tv, K, nr), ggml_view_2d(c, cval, K, nr, K * sizeof(float), off * sizeof(float))));
+                } else {
+                    ggml_tensor * a  = ggml_argmax(c, lgn);                                 // [nr]
+                    ggml_tensor * mx = ggml_get_rows(c, ggml_reshape_3d(c, lgn, 1, w->ne[1], nr), ggml_reshape_2d(c, a, 1, nr));
+                    ggml_build_forward_expand(gf, ggml_cpy(c, a, ggml_view_1d(c, am, nr, (size_t) j * n_max * sizeof(int32_t))));
+                    ggml_build_forward_expand(gf, ggml_cpy(c, ggml_reshape_1d(c, mx, nr), ggml_view_1d(c, val, nr, (size_t) j * n_max * sizeof(float))));
+                }
                 if (lgall) {
                     GGML_ASSERT(nr <= n_full);
                     const size_t V = ggml_nelements(lg0);
@@ -1306,6 +1521,34 @@ struct streamer_t {
         ggml_backend_synchronize(compute);
 
         const int n_chunks = (int) head.size();
+        if (cid) {
+            const int K = g_noise.top_k;
+            std::vector<int32_t> ci((size_t) n_chunks * n_max * K);
+            std::vector<float>   cv(ci.size());
+            ggml_backend_tensor_get(cid,  ci.data(), 0, ci.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(cval, cv.data(), 0, cv.size() * sizeof(float));
+            if (want_gap) {
+                logits0.resize(ggml_nelements(lg0));
+                ggml_backend_tensor_get(lg0, logits0.data(), 0, logits0.size() * sizeof(float));
+                gap = 0;
+            }
+            std::vector<int32_t> out(nr);
+            std::vector<std::pair<float, int32_t>> cc;
+            for (int r = 0; r < nr; ++r) {
+                cc.clear();
+                for (int j = 0; j < n_chunks; ++j) {
+                    for (int k = 0; k < K; ++k) {
+                        const size_t i = ((size_t) j * n_max + r) * K + k;
+                        cc.push_back({cv[i], ci[i] + (int32_t) head_row0[j]});
+                    }
+                }
+                keep_set(cc, K, g_noise.top_p, g_noise.T);
+                out[r] = sample_kept(cc, b.pos[b.rows[r]] + 1);
+            }
+            tm.compute += now_s() - t0;
+            tm.calls++;
+            return out;
+        }
         std::vector<int32_t> a((size_t) n_chunks * n_max);
         std::vector<float>   v((size_t) n_chunks * n_max);
         ggml_backend_tensor_get(am, a.data(), 0, a.size() * sizeof(int32_t));
@@ -2205,6 +2448,11 @@ struct args_t {
     int rows = 0;                   // rows per level forward (0: width x (1 + mtp_len))
     std::string draft_vocab;        // ranked token ids, one per line: the draft's lm_head is cut to the first draft_vocab_n
     int draft_vocab_n = 0;
+    float temp = 0.0f;              // > 0: sampled decoding at this temperature (noise_t)
+    int top_k = 0, draft_top_k = -1;   // draft: -1 = the target's
+    float top_p = 1.0f, draft_top_p = -1.0f;
+    bool draft_blind = false;
+    uint64_t seed = 0;
     bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
 };
 
@@ -2257,6 +2505,13 @@ static args_t parse(int argc, char ** argv) {
         else if (s == "--draft-vocab")  a.draft_vocab = next();
         else if (s == "--draft-vocab-n") a.draft_vocab_n = std::stoi(next());
         else if (s == "--chat")         a.chat = true;
+        else if (s == "--temp")         a.temp = std::stof(next());
+        else if (s == "--seed")         a.seed = std::stoull(next());
+        else if (s == "--top-k")        a.top_k = std::stoi(next());
+        else if (s == "--top-p")        a.top_p = std::stof(next());
+        else if (s == "--draft-top-k")  a.draft_top_k = std::stoi(next());
+        else if (s == "--draft-top-p")  a.draft_top_p = std::stof(next());
+        else if (s == "--draft-blind")  a.draft_blind = true;
         else if (s == "--check-greedy") a.check = true;
         else if (s == "--no-fuse")      a.no_fuse = true;
         else if (s == "-v")             a.verbose = true;
@@ -2483,6 +2738,39 @@ int main(int argc, char ** argv) {
                 (long long) dnet.m().output->ne[1], ggml_nbytes(dnet.head) / 1048576.0);
     }
 
+    noise_tab_t noise_t_tab, noise_d_tab;
+    if (args.temp > 0) {
+        if (self_draft) DIE("--temp needs -md");
+        const int V = (int) target.m().output->ne[1];
+        if (draft.m().output->ne[1] != V) DIE("--temp: draft and target vocabularies differ");
+        if (args.top_p < 1.0f && args.top_k <= 0) DIE("--top-p needs --top-k (its candidates come from the top-k)");
+        g_noise.top_k  = args.top_k;
+        g_noise.top_p  = args.top_p;
+        g_noise.dtop_k = args.draft_top_k >= 0 ? args.draft_top_k : args.top_k;
+        g_noise.dtop_p = args.draft_top_p >= 0 ? args.draft_top_p : args.top_p;
+        g_noise.init(args.temp, args.seed, V);
+        if (g_noise.cand()) {
+            if (!args.stream) DIE("--top-k needs --stream");
+            if (g_noise.dtop_k <= 0) DIE("--top-k: --draft-top-k must be > 0");
+            g_noise.blind = args.draft_blind;
+            if (args.mtp && !args.draft_blind) {
+                // the MTP guesses run in the draft's graph, so their noise needs the draft's VRAM table
+                noise_d_tab.init((int) dnet.out()->ne[1], dnet.head ? dnet.head_tok : std::vector<int32_t>(), ggml_backend_dev_buffer_type(gpu_dev));
+                dnet.noise = &noise_d_tab;
+            }
+            fprintf(stderr, "sampling: T %.3f, seed %llu, top-k %d top-p %.3f (draft: top-k %d top-p %.3f), MTP noise table %.0f MiB\n",
+                    args.temp, (unsigned long long) args.seed, g_noise.top_k, g_noise.top_p, g_noise.dtop_k, g_noise.dtop_p,
+                    noise_d_tab.tab ? ggml_nbytes(noise_d_tab.tab) / 1048576.0 : 0.0);
+        } else {
+            noise_t_tab.init(V, {}, ggml_backend_dev_buffer_type(gpu_dev));
+            noise_d_tab.init((int) dnet.out()->ne[1], dnet.head ? dnet.head_tok : std::vector<int32_t>(), ggml_backend_dev_buffer_type(gpu_dev));
+            target.noise = &noise_t_tab;
+            dnet.noise = &noise_d_tab;
+            fprintf(stderr, "sampling: T %.3f, seed %llu, noise tables %.0f MiB\n", args.temp, (unsigned long long) args.seed,
+                    (ggml_nbytes(noise_t_tab.tab) + ggml_nbytes(noise_d_tab.tab)) / 1048576.0);
+        }
+    }
+
     memory_t mem;
     auto cache_type = [](const std::string & t, const char * what) {
         if (t == "f32")  return GGML_TYPE_F32;
@@ -2550,6 +2838,8 @@ int main(int argc, char ** argv) {
         if (!streamer) DIE("--dist-dump needs --stream");
         g_dist = fopen(args.dist_dump.c_str(), "w");
         if (!g_dist) DIE("cannot write %s", args.dist_dump.c_str());
+        g_dist_h = fopen((args.dist_dump + ".h.bin").c_str(), "wb");
+        if (!g_dist_h) DIE("cannot write %s.h.bin", args.dist_dump.c_str());
     }
     std::string dist_name;
     if (!args.kl_base.empty()) {
@@ -2681,6 +2971,8 @@ int main(int argc, char ** argv) {
                     const dnode_t & nd = drf.nodes[drf.out_id[i]];
                     if (nd.dist_ids.empty()) continue;
                     const float * l = tgt.full.data() + (size_t) tgt.full_row[i] * V;
+                    fwrite(nd.dist_h.data(), sizeof(float), E, g_dist_h);
+                    fwrite(vh.data() + (size_t) i * E, sizeof(float), E, g_dist_h);
                     const float mx = *std::max_element(l, l + V);
                     double z = 0;
                     for (size_t t = 0; t < V; ++t) z += p[t] = exp((double) l[t] - mx);
@@ -2982,6 +3274,12 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "  batched (%zu rows) vs serial logits there: max |diff| %.4f, rms diff %.4f (rms logit %.3f); "
                     "margin specexec-serial token: serial %.4f, batched %.4f\n", all.size(), mx, std::sqrt(ss / a.size()),
                     std::sqrt(sa / a.size()), a[out[same]] - a[ser[same]], b[out[same]] - b[ser[same]]);
+            if (args.temp > 0) {
+                const int64_t np = (int64_t) prompt.size() + (int64_t) same;   // the position both picked a token for
+                const double dn = g_noise.at(np, out[same]) - g_noise.at(np, ser[same]);
+                fprintf(stderr, "  with the noise (T g diff %.4f): noised margin specexec-serial token: serial %.4f, batched %.4f\n",
+                        dn, a[out[same]] - a[ser[same]] + dn, b[out[same]] - b[ser[same]] + dn);
+            }
         }
     }
     if (args.check) {
@@ -2999,6 +3297,8 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (args.temp > 0) fprintf(stderr, "noise: %ld rows generated, %.1f ms each\n", g_noise.n_rows,
+                               g_noise.n_rows ? g_noise.t_fill / g_noise.n_rows * 1e3 : 0.0);
     ggml_backend_sched_free(target.sched);
     if (!self_draft) ggml_backend_sched_free(draft.sched);
     ggml_backend_buffer_free(mem.buf);
