@@ -1,5 +1,5 @@
 set(TARGET llama-specexec-hybrid)
-add_executable(${TARGET} specexec-hybrid.cpp)
+add_executable(${TARGET} specexec-hybrid.cpp engine.h)
 install(TARGETS ${TARGET} RUNTIME)
 # builds its own graphs over llama_model's tensors, so it reads the internal headers
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
