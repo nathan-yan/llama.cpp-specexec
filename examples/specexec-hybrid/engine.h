@@ -1694,10 +1694,14 @@ struct target_t {
     // runs tokens as a chain from the committed state at prefix_len and commits all of them;
     // returns the argmax after the last one
     // h (--mtp, streamed only): every token's hidden state, appended
-    int32_t prefill(const std::vector<int32_t> & tokens, int prefix_len, int chunk, std::vector<float> * h = nullptr) {
+    // chunks end at multiples of chunk in absolute position, so a prefill resumed from a chunk boundary
+    // runs the same batches as one from 0 (and gives the same state). on_chunk (if set) sees the
+    // position each chunk ends at
+    int32_t prefill(const std::vector<int32_t> & tokens, int prefix_len, int chunk, std::vector<float> * h = nullptr,
+                    const std::function<void(int)> & on_chunk = nullptr) {
         int32_t next = -1;
-        for (int i0 = 0; i0 < (int) tokens.size(); i0 += chunk) {
-            const int n = std::min(chunk, (int) tokens.size() - i0);
+        for (int i0 = 0, n = 0; i0 < (int) tokens.size(); i0 += n) {
+            n = std::min(chunk - (prefix_len + i0) % chunk, (int) tokens.size() - i0);
             std::vector<int32_t> tok(tokens.begin() + i0, tokens.begin() + i0 + n);
             std::vector<int> parent(n);
             for (int i = 0; i < n; ++i) parent[i] = i - 1;
@@ -1714,6 +1718,7 @@ struct target_t {
                 streamer->get_h(hc, n);
                 h->insert(h->end(), hc.begin(), hc.end());
             }
+            if (on_chunk) on_chunk(prefix_len + i0 + n);
         }
         return next;
     }
@@ -1928,8 +1933,8 @@ struct drafter_t {
     void mtp_commit(const std::vector<float> & h, const std::vector<int32_t> & tok, int pos0) {
         const int E = net.hp.n_embd, N = (int) tok.size();
         GGML_ASSERT((int) h.size() == N * E);
-        for (int i0 = 0; i0 < N; i0 += 512) {
-            const int n = std::min(512, N - i0);
+        for (int i0 = 0, n = 0; i0 < N; i0 += n) {
+            n = std::min(512 - (pos0 + i0) % 512, N - i0);   // aligned like target_t::prefill
             ggml_context * c = arena_ctx(arena_commit, GRAPH_MAX);
             ggml_cgraph * gf = ggml_new_graph_custom(c, GRAPH_MAX, false);
             ggml_tensor * ht = ggml_new_tensor_2d(c, GGML_TYPE_F32, E, n);
@@ -2430,6 +2435,11 @@ struct args_t {
     // the default --temp is 0, so a server can take each request's temperature and top-k
     bool sampling = false;
     int max_top_k = 64;
+    int prefix_cache = 0;           // --prefix-cache: recurrent-state checkpoints kept for prefix reuse (0: off)
+    int ckpt_every = 4096;          // --ckpt-every: also checkpoint at multiples of this inside a prefill
+    bool ckpt_end = false;          // --ckpt-end 1: also checkpoint at the prompt's own end. Saves up to a chunk of
+                                    // prefill per turn, but a resume there batches the prefill differently
+                                    // from a cold run, so outputs stop matching cold runs (near-tie flips)
     bool stream = false, draft_head_host = false, chat = false, check = false, verbose = false, log = false, no_fuse = false;
 };
 
@@ -2499,6 +2509,9 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr)
         else if (s == "--log")          a.log = true;
         else if (s == "--sampling")     a.sampling = true;
         else if (s == "--max-top-k")    a.max_top_k = std::stoi(next());
+        else if (s == "--prefix-cache") a.prefix_cache = std::stoi(next());
+        else if (s == "--ckpt-every")   a.ckpt_every = std::stoi(next());
+        else if (s == "--ckpt-end")     a.ckpt_end = std::stoi(next()) != 0;
         else if (!extra || !extra(s, next)) DIE("unknown argument %s", s.c_str());
     }
     if (a.target.empty()) DIE("usage: %s -m target.gguf [-md draft.gguf] [--lora a.gguf] -p prompt ...", argv[0]);
@@ -2553,6 +2566,7 @@ struct gen_t {
     long accepted = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0, n_path_hit = 0, n_leaf = 0;
     bool context_full = false;   // stopped because the next tree would not fit in n_ctx
     bool stopped = false;        // the token callback asked to stop
+    int n_reused = 0;            // prompt tokens restored from a prefix checkpoint instead of prefilled
 };
 
 // the tokens a step adds to the output (the first is the prefill's); return false to stop after them
@@ -2902,6 +2916,66 @@ struct engine_t {
         return cache[t] = std::move(y);
     }
 
+    // --prefix-cache: the committed recurrent state (and the MTP chain's hidden state) at a position,
+    // copied to host RAM. Attention and MTP K/V are masked by position, so with this a sequence can
+    // resume at pos as long as cells [0, pos) still hold its tokens
+    struct ckpt_t {
+        int pos = 0;
+        std::vector<std::vector<uint8_t>> conv, ssm;
+        std::vector<float> chain_h;
+        uint64_t used = 0;
+    };
+    std::vector<ckpt_t> ckpts;
+    std::vector<int32_t> kv_tokens;   // the prompt whose K/V fill the low cells (generated tokens come after)
+    uint64_t ckpt_clock = 0;
+
+    void save_prefix(int pos, const float * h_last) {
+        for (auto & c : ckpts) if (c.pos == pos) { c.used = ++ckpt_clock; return; }
+        ckpt_t * c = nullptr;
+        if ((int) ckpts.size() < args.prefix_cache) {
+            ckpts.emplace_back();
+            c = &ckpts.back();
+        } else {
+            c = &*std::min_element(ckpts.begin(), ckpts.end(), [](const ckpt_t & a, const ckpt_t & b) { return a.used < b.used; });
+        }
+        c->pos = pos;
+        c->used = ++ckpt_clock;
+        c->conv.resize(mem.conv.size());
+        c->ssm.resize(mem.ssm.size());
+        for (size_t il = 0; il < mem.conv.size(); ++il) {
+            if (!mem.conv[il]) continue;
+            c->conv[il].resize(ggml_nbytes(mem.conv[il]));
+            c->ssm[il].resize(ggml_nbytes(mem.ssm[il]));
+            ggml_backend_tensor_get(mem.conv[il], c->conv[il].data(), 0, c->conv[il].size());
+            ggml_backend_tensor_get(mem.ssm[il], c->ssm[il].data(), 0, c->ssm[il].size());
+        }
+        if (h_last) c->chain_h.assign(h_last, h_last + E);
+        else c->chain_h.clear();
+    }
+
+    // restores the furthest checkpoint the prompt extends (leaving at least one token to prefill) and
+    // returns its position, or 0. Cells from there on get the new tokens, so later checkpoints go
+    int restore_prefix(const std::vector<llama_token> & prompt) {
+        size_t L = 0;
+        while (L < prompt.size() && L < kv_tokens.size() && prompt[L] == kv_tokens[L]) ++L;
+        const ckpt_t * best = nullptr;
+        for (const auto & c : ckpts) {
+            if ((size_t) c.pos <= L && (size_t) c.pos < prompt.size() && (!best || c.pos > best->pos)) best = &c;
+        }
+        const int start = best ? best->pos : 0;
+        if (best) {
+            for (size_t il = 0; il < mem.conv.size(); ++il) {
+                if (!mem.conv[il]) continue;
+                ggml_backend_tensor_set(mem.conv[il], best->conv[il].data(), 0, best->conv[il].size());
+                ggml_backend_tensor_set(mem.ssm[il], best->ssm[il].data(), 0, best->ssm[il].size());
+            }
+            drf->chain_h = best->chain_h;
+        }
+        ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const ckpt_t & c) { return c.pos > start; }), ckpts.end());
+        kv_tokens.assign(prompt.begin(), prompt.end());
+        return start;
+    }
+
     // one generation from a fresh cache; counters of the drafter and the target are reset first.
     // p must pass check(). on_tokens (if set) sees the output as it grows, at most p.n_gen tokens
     gen_t generate(const std::vector<llama_token> & prompt, const gen_params & p, const on_tokens_t & on_tokens = nullptr) {
@@ -2913,7 +2987,10 @@ struct engine_t {
             return z;
         };
         gen_t g;
-        mem.clear_committed();
+        // --prefix-cache: resume from the latest checkpoint the prompt extends, else start fresh
+        const int start = args.prefix_cache > 0 ? restore_prefix(prompt) : 0;
+        if (start == 0) mem.clear_committed();
+        g.n_reused = start;
         drf->n_early_stops = 0;
         drf->n_orphan_pops = 0;
         drf->tm = {};
@@ -2921,15 +2998,28 @@ struct engine_t {
         drf->n_guess2 = drf->n_guess2_hit = drf->n_guess2_top1 = 0;
         const double t0 = now_s();
         std::vector<float> prompt_h;
-        int32_t first = tgt->prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, args.chunk, args.mtp ? &prompt_h : nullptr);
+        const int N = (int) prompt.size();
+        // checkpoints inside the prefill: every ckpt_every, and the last chunk boundary before the end,
+        // the furthest point a cold run passes through too (so resuming there is exact)
+        const int last_boundary = (N - 1) / args.chunk * args.chunk;
+        auto on_chunk = [&](int end) {
+            if (args.prefix_cache <= 0 || end >= N) return;
+            if (end % args.ckpt_every == 0 || end == last_boundary) {
+                save_prefix(end, args.mtp ? prompt_h.data() + prompt_h.size() - E : nullptr);
+            }
+        };
+        int32_t first = tgt->prefill(std::vector<int32_t>(prompt.begin() + start, prompt.end()), start, args.chunk,
+                                     args.mtp ? &prompt_h : nullptr, on_chunk);
         if (args.mtp) {
-            // MTP context: (h_{q-1}, t_q) at every prompt position (h_{-1} = 0), then the first
-            // generated token pairs with the last prompt position
-            std::vector<float> h((size_t) prompt.size() * E, 0.0f);
+            // MTP context: (h_{q-1}, t_q) at every prompt position (h_{-1} = 0, or the checkpoint's at a
+            // resume), then the first generated token pairs with the last prompt position
+            std::vector<float> h((size_t) (N - start) * E, 0.0f);
+            if (start > 0) std::copy(drf->chain_h.begin(), drf->chain_h.end(), h.begin());
             std::copy(prompt_h.begin(), prompt_h.end() - E, h.begin() + E);
-            drf->mtp_commit(h, std::vector<int32_t>(prompt.begin(), prompt.end()), 0);
+            drf->mtp_commit(h, std::vector<int32_t>(prompt.begin() + start, prompt.end()), start);
             drf->chain_h.assign(prompt_h.end() - E, prompt_h.end());
         }
+        if (args.prefix_cache > 0 && args.ckpt_end) save_prefix(N, args.mtp ? drf->chain_h.data() : nullptr);
         g.t_prefill = now_s() - t0;
 
         int prefix_len = (int) prompt.size();

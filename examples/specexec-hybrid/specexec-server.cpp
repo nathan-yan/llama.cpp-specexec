@@ -16,6 +16,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
+#include <pthread.h>
 #include <deque>
 #include <mutex>
 #include <random>
@@ -251,9 +252,11 @@ struct server_t {
         const double gen_ms = g.t_gen * 1e3, prefill_ms = g.t_prefill * 1e3;
         const int steps = std::max(1, g.steps);
         const json timings = {
-            {"prompt_n", (int) j.prompt.size()},
+            // as llama-server: prompt_n tokens were prefilled, cache_n came from a prefix checkpoint
+            {"prompt_n", (int) j.prompt.size() - g.n_reused},
+            {"cache_n", g.n_reused},
             {"prompt_ms", prefill_ms},
-            {"prompt_per_second", j.prompt.size() / std::max(1e-9, g.t_prefill)},
+            {"prompt_per_second", (j.prompt.size() - g.n_reused) / std::max(1e-9, g.t_prefill)},
             {"predicted_n", n_out},
             {"predicted_ms", gen_ms},
             {"predicted_per_second", n_out / std::max(1e-9, g.t_gen)},
@@ -271,11 +274,12 @@ struct server_t {
         };
         const json usage = {
             {"prompt_tokens", (int) j.prompt.size()},
+            {"prompt_tokens_details", {{"cached_tokens", g.n_reused}}},
             {"completion_tokens", n_out},
             {"total_tokens", (int) j.prompt.size() + n_out},
         };
-        fprintf(stderr, "req %s: %zu prompt, %d tok, prefill %.2f s, %.2f tok/s, %d steps, %.2f acc/step, %s\n",
-                j.id.c_str(), j.prompt.size(), n_out, g.t_prefill, n_out / std::max(1e-9, g.t_gen), g.steps,
+        fprintf(stderr, "req %s: %zu prompt (%d reused), %d tok, prefill %.2f s, %.2f tok/s, %d steps, %.2f acc/step, %s\n",
+                j.id.c_str(), j.prompt.size(), g.n_reused, n_out, g.t_prefill, n_out / std::max(1e-9, g.t_gen), g.steps,
                 g.accepted / (double) steps, finish_reason.c_str());
 
         if (j.stream) {
@@ -435,14 +439,30 @@ static server_http_res_ptr respond(server_t & srv, const job_ptr & j, const serv
     return res;
 }
 
-static std::function<void()> g_shutdown;
-static void on_signal(int) {
-    static std::atomic<int> n{0};
-    if (n++ > 0) _exit(1);
-    if (g_shutdown) g_shutdown();
-}
-
 int main(int argc, char ** argv) {
+    // SIGINT/SIGTERM are blocked in every thread (set before any is created, so they inherit it) and
+    // taken by one thread with sigwait, where stopping the server is ordinary code; a signal
+    // handler that locks a mutex or stops httplib can deadlock against the thread it interrupted
+    sigset_t stop_sigs;
+    sigemptyset(&stop_sigs);
+    sigaddset(&stop_sigs, SIGINT);
+    sigaddset(&stop_sigs, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
+    std::function<void()> shutdown;   // set once the server runs; before that a signal exits at once
+    std::mutex shutdown_m;
+    std::thread([&] {
+        int sig = 0;
+        sigwait(&stop_sigs, &sig);
+        {
+            std::lock_guard<std::mutex> lk(shutdown_m);
+            if (!shutdown) _exit(1);
+            fprintf(stderr, "signal %d: shutting down (again to exit at once)\n", sig);
+            shutdown();
+        }
+        sigwait(&stop_sigs, &sig);
+        _exit(1);
+    }).detach();
+
     server_args_t sa;
     sa.http.port = 8080;
     sa.http.ui = false;
@@ -463,6 +483,10 @@ int main(int argc, char ** argv) {
     });
     // greedy and sampled requests share the process
     args.sampling = true;
+    // agents resend the whole conversation each turn: resume from the longest checkpointed prefix
+    bool prefix_cache_set = false;
+    for (int i = 1; i < argc; ++i) prefix_cache_set |= std::string(argv[i]) == "--prefix-cache";
+    if (!prefix_cache_set) args.prefix_cache = 8;
 
     server_http_context http;
     if (!http.init(sa.http)) DIE("cannot initialize the HTTP server");
@@ -665,16 +689,17 @@ int main(int argc, char ** argv) {
     http.is_ready = true;
     fprintf(stderr, "ready: model %s, n_ctx %d, usable context %d\n", sa.alias.c_str(), eng.mem.n_ctx, srv.usable_ctx);
 
-    g_shutdown = [&] {
-        {
-            std::lock_guard<std::mutex> lk(srv.qm);
-            srv.quit = true;
-            srv.qcv.notify_all();
-        }
-        http.stop();
-    };
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
+    {
+        std::lock_guard<std::mutex> lk(shutdown_m);
+        shutdown = [&] {
+            {
+                std::lock_guard<std::mutex> lk(srv.qm);
+                srv.quit = true;
+                srv.qcv.notify_all();
+            }
+            http.stop();
+        };
+    }
 
     http.join();
     {
