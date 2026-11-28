@@ -48,6 +48,12 @@ enum class api_t { chat, completions_oai, completion };
 struct job_t {
     api_t api = api_t::chat;
     bool stream = false, include_usage = false, return_tokens = false;
+    // stream_options.continuous_usage_stats (vLLM's name) or timings_per_token (llama-server's): every
+    // chunk carries the running usage, so a client can show tokens/s live; a chunk is one engine step,
+    // often 10-30 tokens, so counting chunks says little
+    bool continuous_usage = false;
+    int n_generated = 0;                   // tokens the engine has produced so far (EOS included)
+    double t_first = 0;                    // when the first token arrived (end of prefill)
     std::string id, model;
     std::vector<llama_token> prompt;
     gen_params p;
@@ -143,7 +149,17 @@ struct server_t {
     json chat_chunk(const job_t & j, json delta, json finish_reason = nullptr) const {
         json c = chunk_base(j, "chat.completion.chunk");
         c["choices"] = json::array({json{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", std::move(finish_reason)}}});
+        add_running_usage(j, c);
         return c;
+    }
+
+    static void add_running_usage(const job_t & j, json & c) {
+        if (!j.continuous_usage || j.n_generated == 0) return;
+        const int np = (int) j.prompt.size();
+        c["usage"] = {{"prompt_tokens", np}, {"completion_tokens", j.n_generated}, {"total_tokens", np + j.n_generated}};
+        const double ms = (now_s() - j.t_first) * 1e3;
+        c["timings"] = {{"predicted_n", j.n_generated}, {"predicted_ms", ms},
+                        {"predicted_per_second", ms > 0 ? (j.n_generated - 1) / (ms / 1e3) : 0.0}};
     }
 
     json text_chunk(const job_t & j, const std::string & text, json finish_reason = nullptr) const {
@@ -152,6 +168,7 @@ struct server_t {
         }
         json c = chunk_base(j, "text_completion");
         c["choices"] = json::array({json{{"index", 0}, {"text", text}, {"logprobs", nullptr}, {"finish_reason", std::move(finish_reason)}}});
+        add_running_usage(j, c);
         return c;
     }
 
@@ -187,6 +204,8 @@ struct server_t {
         };
 
         auto on_tokens = [&](const int32_t * toks, size_t n) -> bool {
+            if (j.n_generated == 0) j.t_first = now_s();
+            j.n_generated += (int) n;
             for (size_t i = 0; i < n && !hit_eos; ++i) {
                 if (llama_vocab_is_eog(vocab, toks[i])) { hit_eos = true; break; }
                 gen.append(out_piece(vocab, toks[i]), toks[i]);
@@ -589,6 +608,8 @@ int main(int argc, char ** argv) {
         j->model = json_value(body, "model", sa.alias);
         j->stream = json_value(body, "stream", false);
         j->include_usage = j->stream && json_value(json_value(body, "stream_options", json::object()), "include_usage", false);
+        j->continuous_usage = j->stream && (json_value(json_value(body, "stream_options", json::object()), "continuous_usage_stats", false) ||
+                                            json_value(body, "timings_per_token", false));
         j->prompt = tokenize(eng.vocab, lp.at("prompt").get<std::string>(), true);
         check_ctx(j->prompt);
         j->p = request_params(eng, sa, body, srv.usable_ctx, j->seed);
@@ -610,6 +631,8 @@ int main(int argc, char ** argv) {
             j->model = json_value(body, "model", sa.alias);
             j->stream = json_value(body, "stream", false);
             j->include_usage = j->stream && json_value(json_value(body, "stream_options", json::object()), "include_usage", false);
+            j->continuous_usage = j->stream && (json_value(json_value(body, "stream_options", json::object()), "continuous_usage_stats", false) ||
+                                                json_value(body, "timings_per_token", false));
             if (!body.contains("prompt")) throw std::invalid_argument("'prompt' is required");
             const json & pr = body.at("prompt");
             if (pr.is_string()) {
