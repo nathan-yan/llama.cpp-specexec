@@ -30,6 +30,7 @@ struct server_args_t {
     int   sampled_top_k = 20;              // what a sampled request without top_k / top_p gets (Qwen's recommended
     float sampled_top_p = 0.95f;           // values, and the setting the noise-aware drafting was tuned on)
     std::string chat_template_file;
+    std::string log_requests;              // append each generation request's body here (JSONL), to see what a client sends
 };
 
 // the text of a token as the client sees it: control tokens (<|im_end|>) render empty, added
@@ -454,6 +455,7 @@ int main(int argc, char ** argv) {
         else if (s == "--default-reasoning-effort") sa.reasoning_effort = next();
         else if (s == "--draft-temp-sampled")       sa.draft_temp_sampled = std::stof(next());
         else if (s == "--chat-template-file")       sa.chat_template_file = next();
+        else if (s == "--log-requests")             sa.log_requests = next();
         else if (s == "--sampled-top-k")            sa.sampled_top_k = std::stoi(next());
         else if (s == "--sampled-top-p")            sa.sampled_top_p = std::stof(next());
         else return false;
@@ -505,11 +507,41 @@ int main(int argc, char ** argv) {
     });
     http.get("/props", props);
 
+    std::mutex log_m;
+    auto log_request = [&](const std::string & path, const std::string & body) {
+        if (sa.log_requests.empty()) return;
+        std::lock_guard<std::mutex> lk(log_m);
+        std::ofstream f(sa.log_requests, std::ios::app);
+        f << safe_json_to_str(json{{"time", std::time(nullptr)}, {"path", path}, {"body", json::parse(body)}}) << "\n";
+    };
+
     // the prompt a chat request renders to, and its parser session
     auto chat_prompt = [&](json body, common_chat_session & session) {
         if (!sa.reasoning_effort.empty() && !body.contains("reasoning_effort")) body["reasoning_effort"] = sa.reasoning_effort;
+        // Qwen3.8's template knows xhigh, medium and low (and "none" turns thinking off); clients such
+        // as Pi also send OpenAI's other levels, which go to the nearest one the template has
+        if (body.contains("reasoning_effort") && body.at("reasoning_effort").is_string()) {
+            static const std::map<std::string, std::string> nearest = {
+                {"minimal", "low"}, {"high", "xhigh"}, {"max", "xhigh"}, {"off", "none"}};
+            auto it = nearest.find(body.at("reasoning_effort").get<std::string>());
+            if (it != nearest.end()) body["reasoning_effort"] = it->second;
+        }
+        // tool_choice "none": nothing enforces it until grammar-constrained decoding, and a model shown
+        // the tools still writes calls (as raw text in content), so the tools leave the prompt instead
+        if (json_value(body, "tool_choice", std::string()) == "none") {
+            body.erase("tools");
+            body.erase("tool_choice");
+        }
         std::vector<raw_buffer> files;
-        json lp = oaicompat_chat_params_parse(eng.vocab, body, srv.chat_params, files, session);
+        json lp;
+        try {
+            lp = oaicompat_chat_params_parse(eng.vocab, body, srv.chat_params, files, session);
+        } catch (const std::invalid_argument &) {
+            throw;
+        } catch (const std::exception & e) {
+            // the template's raise_exception() and malformed messages are the request's fault
+            throw std::invalid_argument(e.what());
+        }
         if (!files.empty()) throw std::invalid_argument("this server takes text only");
         return lp;
     };
@@ -524,6 +556,7 @@ int main(int argc, char ** argv) {
 
     auto chat = wrap([&](const server_http_req & req) {
         json body = json::parse(req.body);
+        log_request(req.path, req.body);
         auto j = std::make_shared<job_t>();
         common_chat_session session;
         json lp = chat_prompt(body, session);
@@ -546,6 +579,7 @@ int main(int argc, char ** argv) {
     auto completion = [&](api_t api) {
         return wrap([&, api](const server_http_req & req) {
             json body = json::parse(req.body);
+            log_request(req.path, req.body);
             auto j = std::make_shared<job_t>();
             j->api = api;
             j->id = "cmpl-" + random_string();
