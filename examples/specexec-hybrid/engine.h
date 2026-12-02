@@ -2447,8 +2447,8 @@ struct args_t {
 // returns false for one it does not know either
 using extra_arg_t = std::function<bool(const std::string &, const std::function<std::string()> &)>;
 
-static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr) {
-    args_t a;
+// a: the defaults to parse over (the server's differ from the research tool's, e.g. its q8_0 KV cache)
+static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr, args_t a = args_t()) {
     for (int i = 1; i < argc; ++i) {
         std::string s = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) DIE("missing value for %s", s.c_str()); return argv[++i]; };
@@ -2511,6 +2511,7 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr)
         else if (s == "--max-top-k")    a.max_top_k = std::stoi(next());
         else if (s == "--prefix-cache") a.prefix_cache = std::stoi(next());
         else if (s == "--ckpt-every")   a.ckpt_every = std::stoi(next());
+        else if (s == "--chunk")        a.chunk = std::stoi(next());   // prefill batch size (positions, aligned)
         else if (s == "--ckpt-end")     a.ckpt_end = std::stoi(next()) != 0;
         else if (!extra || !extra(s, next)) DIE("unknown argument %s", s.c_str());
     }
@@ -2827,11 +2828,11 @@ struct engine_t {
                         "%.0f MiB for the streamer\n", free_at_start / 1048576.0, used / 1048576.0, margin / 1048576.0,
                         budget / 1048576.0);
             }
-            if (!args.kl_base.empty()) streamer->n_full = 512;
+            if (!args.kl_base.empty()) streamer->n_full = std::max(512, args.n_ctx / 2);  // a chunk scores n_ctx - 1 - n_ctx/2 rows
             else if (args.accept_ratio > 0 || !args.dist_dump.empty()) streamer->n_full = std::max(args.chunk, args.budget + args.depth + 2);  // prefill rows too
             if (args.residual_head) streamer->head_base = draft.m().output;
             if (sampling() && (args.top_k > 0 || args.temp == 0)) streamer->cand_max = std::max(args.top_k, args.sampling ? args.max_top_k : 0);
-            streamer->init(gpu_dev, args.slots, std::max(args.chunk, args.budget + args.depth + 2), args.resident, budget);
+            streamer->init(gpu_dev, args.slots, std::max({args.chunk, args.budget + args.depth + 2, args.kl_base.empty() ? 0 : args.n_ctx}), args.resident, budget);  // --kl-base forwards a whole chunk
             tgt->streamer = streamer.get();
         }
         if (args.accept_ratio > 0 && !streamer) DIE("--accept-ratio needs --stream");
