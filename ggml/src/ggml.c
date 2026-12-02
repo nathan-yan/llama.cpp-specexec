@@ -869,6 +869,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq4_nl,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_nl_ref,
     },
+    [GGML_TYPE_IQ2_KTP] = {
+        .type_name                = "iq2_ktp",
+        .blck_size                = QK_K,
+        .type_size                = IQ2_KTP_TYPE_SIZE,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_iq2_ktp,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_IQ4_XS] = {
         .type_name                = "iq4_xs",
         .blck_size                = QK_K,

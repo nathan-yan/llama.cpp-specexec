@@ -1092,6 +1092,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q6_K> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_IQ2_KTP> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 4;
+    static constexpr int qi = 16;
+    static constexpr int bs = IQ2_KTP_TYPE_SIZE;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_XXS;
