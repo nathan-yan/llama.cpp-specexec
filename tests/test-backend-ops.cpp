@@ -9715,6 +9715,15 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // specexec-hybrid on Qwen3.8: q8_0/f16 K/V read in place, head size 256, GQA 6, heads interleaved in the cache
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t kv : {512, 2048, 4096}) {
+            for (int64_t nb : {3, 8, 13, 16, 24, 32, 48, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t, {0, 2, 1, 3}));
+            }
+        }
+    }
     // few rows and a long K at ncols_dst > 1: the MMVQ few-rows variant (a LoRA's A)
     for (int64_t n : {2, 3, 5, 8}) for (int64_t m : {1, 64, 77}) for (int64_t k : {2048, 17408}) {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
@@ -12100,6 +12109,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // specexec draft/verify attention on Qwen3.8-27B: D 256, 4 KV heads x GQA 6, heads interleaved in the cache
+    // (permute), 8-64 query rows (tree levels and verification), contexts of 8k-56k
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t kv : {8192, 26624, 57344}) {
+            for (int64_t nb : {8, 16, 32, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t, {0, 2, 1, 3}));
+            }
+        }
+    }
 
     // specexec-hybrid's Q2_K draft (Qwen3.8-27B): FFN gate/up and down, GDN qkv; a draft level is 8 rows.
     // The single matrices fit the 4070's 36 MB L2 across reruns; the 4x-wide ones (117, 94 MB) stream from DRAM like the forward
