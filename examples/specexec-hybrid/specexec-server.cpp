@@ -485,6 +485,8 @@ int main(int argc, char ** argv) {
     server_args_t sa;
     sa.http.port = 8080;
     sa.http.ui = false;
+    args_t defaults;
+    defaults.type_k = defaults.type_v = "q8_0";   // served contexts are long: q8_0 holds about twice the tokens of f16
     args_t args = parse(argc, argv, [&](const std::string & s, const std::function<std::string()> & next) {
         if      (s == "--host")                     sa.http.hostnames = {next()};
         else if (s == "--port")                     sa.http.port = std::stoi(next());
@@ -499,7 +501,7 @@ int main(int argc, char ** argv) {
         else if (s == "--sampled-top-p")            sa.sampled_top_p = std::stof(next());
         else return false;
         return true;
-    });
+    }, defaults);
     // greedy and sampled requests share the process
     args.sampling = true;
     // agents resend the whole conversation each turn: resume from the longest checkpointed prefix
