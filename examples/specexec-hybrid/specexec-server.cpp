@@ -287,6 +287,8 @@ struct server_t {
             {"accepted_per_step", g.accepted / (double) steps},
             {"draft_ms_per_step", g.t_draft * 1e3 / steps},
             {"target_ms_per_step", g.t_target * 1e3 / steps},
+            {"tree_rows_per_step", g.n_tree_rows / (double) steps},
+            {"draft_fwd_per_step", g.n_draft_fwd / (double) steps},
             {"context_full", g.context_full},
             {"seed", j.seed},
             {"out_hash", hash_hex},
@@ -708,7 +710,7 @@ int main(int argc, char ** argv) {
             /* force_pure_content    */ false,
         };
     }
-    srv.usable_ctx = eng.mem.n_ctx - (std::max(args.budget, (args.depth - 1) * eng.drf->rows_per_level()) + 2);
+    srv.usable_ctx = eng.mem.n_ctx - (std::max(args.tree_rows(), (args.depth - 1) * eng.drf->rows_per_level()) + 2);
 
     std::thread worker([&] { srv.worker(); });
     http.is_ready = true;

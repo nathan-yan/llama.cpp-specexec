@@ -46,7 +46,10 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <deque>
 #include <map>
+#include <queue>
+#include <set>
 #include <numeric>
 #include <memory>
 #include <limits>
@@ -351,14 +354,15 @@ struct net_t {
         return ggml_add(ctx, y, ggml_mul_mat(ctx, w.b, ax));
     }
 
-    // w x (+ the LoRA delta of w); `wc` is the tensor actually multiplied, w or its staged copy
-    ggml_tensor * mm(ggml_context * ctx, ggml_tensor * w, ggml_tensor * wc, ggml_tensor * x) const {
+    // w x (+ the LoRA delta of w); `wc` is the tensor actually multiplied, w or its staged copy.
+    // use_lora false: the bare product, which is what a --residual target adds (the LoRA is the draft's alone)
+    ggml_tensor * mm(ggml_context * ctx, ggml_tensor * w, ggml_tensor * wc, ggml_tensor * x, bool use_lora = true) const {
         ggml_tensor * y = ggml_mul_mat(ctx, wc, x);
         if (base) {
             auto bt = base_w.find(w);
-            if (bt != base_w.end()) y = ggml_add(ctx, y, base->mm(ctx, bt->second, bt->second, x));
+            if (bt != base_w.end()) y = ggml_add(ctx, y, base->mm(ctx, bt->second, bt->second, x, false));
         }
-        if (lora) {
+        if (lora && use_lora) {
             auto it = lora->ab.find(w->name);
             if (it != lora->ab.end()) y = delta(ctx, y, it->second, ggml_mul_mat(ctx, it->second.a, x));
         }
@@ -438,7 +442,7 @@ struct net_t {
     // several linears of the same input; a LoRA group shares one A product (and one B product when
     // its B matrices are stacked). Outputs may be strided views.
     std::vector<ggml_tensor *> mm_shared(ggml_context * ctx, const std::vector<ggml_tensor *> & ws,
-                                         const std::vector<ggml_tensor *> & wcs, ggml_tensor * x) const {
+                                         const std::vector<ggml_tensor *> & wcs, ggml_tensor * x, bool use_lora = true) const {
         const int64_t n = x->ne[1];
         ggml_tensor * F = nullptr;                                            // [sum of rows, n]
         auto fit = fused.find(ws[0]);
@@ -452,10 +456,10 @@ struct net_t {
         if (base && base_w.count(ws[0])) {
             std::vector<ggml_tensor *> bws;
             for (ggml_tensor * w : ws) bws.push_back(base_w.at(w));
-            std::vector<ggml_tensor *> bys = base->mm_shared(ctx, bws, bws, x);
+            std::vector<ggml_tensor *> bys = base->mm_shared(ctx, bws, bws, x, false);
             for (size_t i = 0; i < ws.size(); ++i) ys[i] = ggml_add(ctx, ys[i], bys[i]);
         }
-        if (!lora) return ys;
+        if (!lora || !use_lora) return ys;
 
         auto it = lora->a_cat.find(ws[0]->name);
         if (it == lora->a_cat.end()) {
@@ -586,6 +590,15 @@ static llama_model * load_model(const std::string & path, bool stream, bool head
     return m;
 }
 
+// x times an orthonormal Hadamard matrix h, blockwise along x's first dimension (memory_t::rot_k / rot_v);
+// h == nullptr: x unchanged
+static ggml_tensor * hadamard(ggml_context * c, ggml_tensor * h, ggml_tensor * x) {
+    if (!h) return x;
+    ggml_tensor * xc = ggml_is_contiguous(x) ? x : ggml_cont(c, x);
+    ggml_tensor * y = ggml_mul_mat(c, h, ggml_reshape_2d(c, xc, h->ne[0], ggml_nelements(x) / h->ne[0]));
+    return ggml_reshape(c, y, xc);
+}
+
 // ---------------------------------------------------------------------------------------------
 // memory shared by both models
 
@@ -596,6 +609,11 @@ struct memory_t {
     std::vector<ggml_tensor *> k, v;          // attention: [head_dim*n_head_kv, n_ctx], type_k / type_v
     ggml_type type_k = GGML_TYPE_F16, type_v = GGML_TYPE_F16;
     size_t bytes_kv = 0, bytes_pool = 0;      // for the startup report
+    // Hadamard rotations of a quantized KV cache, as stock llama.cpp's llama_kv_cache does (#21038):
+    // K (and Q) per head, so q.k is unchanged and outlier channels spread before quantization; V in
+    // 64-wide blocks, rotated back after attention (H is orthonormal and symmetric: H H = I).
+    // nullptr: not rotated (f16/bf16/f32, or LLAMA_ATTN_ROT_DISABLE=1)
+    ggml_tensor * rot_k = nullptr, * rot_v = nullptr;
     std::vector<ggml_tensor *> conv, ssm;     // committed: [conv_ch, 3], [S, S, H_v, 1]
     std::vector<ggml_tensor *> pconv, pssm;   // draft pool: [conv_ch, 3*n_pool], [S*S*H_v, n_pool]
 
@@ -607,10 +625,16 @@ struct memory_t {
         type_v = type_v_;
         // the conv pool is 2% of the pool's bytes and goes through get_rows/set_rows: keep it 16-bit
         const ggml_type conv_pool_type = ggml_is_quantized(pool_type) ? GGML_TYPE_BF16 : pool_type;
-        ggml_init_params ip = { ggml_tensor_overhead() * 8 * hp.n_layer, nullptr, true };
+        ggml_init_params ip = { ggml_tensor_overhead() * (8 * hp.n_layer + 2), nullptr, true };
         ctx = ggml_init(ip);
         k.assign(hp.n_layer, nullptr); v = k; conv = k; ssm = k; pconv = k; pssm = k;
         const int kv_dim = hp.head_dim * hp.n_head_kv;
+        const char * rot_off = getenv("LLAMA_ATTN_ROT_DISABLE");
+        const bool rot = !(rot_off && atoi(rot_off)) && hp.head_dim % 64 == 0;
+        int n_rot_k = 64;
+        while (hp.head_dim % (2 * n_rot_k) == 0) n_rot_k *= 2;
+        if (rot && ggml_is_quantized(type_k)) rot_k = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rot_k, n_rot_k);
+        if (rot && ggml_is_quantized(type_v)) rot_v = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64);
         for (int il = 0; il < hp.n_layer; ++il) {
             if (hp.recr[il]) {
                 conv[il]  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.conv_ch, hp.d_conv - 1);
@@ -628,6 +652,15 @@ struct memory_t {
         buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
         if (!buf) DIE("failed to allocate the cache");
         ggml_backend_buffer_clear(buf, 0);
+        for (ggml_tensor * h : {rot_k, rot_v}) {
+            if (!h) continue;
+            // Sylvester construction, scaled to be orthonormal
+            const int n = (int) h->ne[0];
+            std::vector<float> m((size_t) n * n);
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j < n; ++j) m[(size_t) i * n + j] = (__builtin_popcount(i & j) & 1 ? -1.0f : 1.0f) / sqrtf((float) n);
+            ggml_backend_tensor_set(h, m.data(), 0, m.size() * sizeof(float));
+        }
     }
 
     // --mtp: K/V of the draft's MTP block, layer index n_layer, n_mtp cells. Cell q < the committed
@@ -703,6 +736,7 @@ static const void * g_skip_net = nullptr;
 static std::vector<char> g_draft_skip;
 static float g_draft_temp = 1.0f;
 static float g_draft_temp_tie = -1.0f;   // --draft-temp-tie: temperature when the top two tie (<0: same as --draft-temp)
+static FILE * g_spec = nullptr;   // --spec-dump: per step, the reached pair and the candidates for it
 static FILE * g_dist = nullptr;   // --dist-dump: keeps each row's unsharpened top-k
 static FILE * g_dist_h = nullptr; // --dist-dump: <path>.h.bin, per record the draft's then the target's normed hidden state (f32)
 static void sharpen_top_lp(std::vector<float> & lp, int topk, float T) {
@@ -933,6 +967,9 @@ static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t
                             hp.freq_base, hp.freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
         K = ggml_rope_multi(c, K, in.pos, nullptr, hp.n_rot, sections, hp.rope_type, hp.n_ctx_orig,
                             hp.freq_base, hp.freq_scale, 0.0f, 1.0f, 32.0f, 1.0f);
+        Q = hadamard(c, mem.rot_k, Q);
+        K = hadamard(c, mem.rot_k, K);
+        V = hadamard(c, mem.rot_v, V);
         ggml_build_forward_expand(gf, ggml_set_rows(c, mem.k[il], ggml_reshape_2d(c, K, kv_dim, n), in.kv_idx));
         ggml_build_forward_expand(gf, ggml_set_rows(c, mem.v[il], V, in.kv_idx));
         ggml_tensor * kc = ggml_view_3d(c, mem.k[il], hd, hp.n_head_kv, sh.n_kv, ggml_row_size(mem.k[il]->type, hd), mem.k[il]->nb[1], 0);
@@ -940,7 +977,7 @@ static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t
         ggml_tensor * fa = ggml_flash_attn_ext(c, ggml_permute(c, Q, 0, 2, 1, 3), ggml_permute(c, kc, 0, 2, 1, 3),
                                                ggml_permute(c, vc, 0, 2, 1, 3), in.mask, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
         ggml_prec_set_acc(fa, GGML_PREC_F32);
-        fa = ggml_reshape_2d(c, fa, hd * hp.n_head, n);
+        fa = hadamard(c, mem.rot_v, ggml_reshape_2d(c, fa, hd * hp.n_head, n));
         cur = mm(L.wo, ggml_mul(c, fa, ggml_sigmoid(c, gate)));
     }
 
@@ -1820,7 +1857,28 @@ struct drafter_t {
     int rows = 0;                 // rows per level forward (0: one per popped node and per guess)
     std::vector<float> chain_h;   // per chain token, the target's hidden state at the position before it
     long n_guess = 0, n_guess_hit = 0, n_guess_top1 = 0, n_level_fwd = 0, n_level_nodes = 0;
+    long n_draft_fwd = 0;         // every draft forward (chain and level), never reset: callers take differences
     long n_guess2 = 0, n_guess2_hit = 0, n_guess2_top1 = 0;
+
+    // --extra: leaves added to the verify only, no draft forward: nodes past the budget, heap candidates
+    // and, under unexpanded leaves, the MTP guess chain at extra_mtp_nll per guess (< 0: no guesses)
+    int extra = 0;
+    int extra_rows = 0;                       // and at most this many verify rows in all (0: no cap)
+    float extra_mtp_nll = 0.5f;
+    bool extra_heap = true;
+    // the extras' rows shrink linearly from all at extra_ctx_full context tokens to none at extra_ctx_off
+    // (0: no taper): each verified row attends over the whole context, which costs more past ~16k
+    int extra_ctx_full = 0, extra_ctx_off = 0;
+    int n_out_base = 0;                       // output nodes before the extras
+    long n_extra = 0, n_extra_mtp = 0, n_rows = 0;
+    // --spec-probe: (node, token) candidates for the reached node left after the extras, best first,
+    // and how often the reached pair ranked below 1, 2, 4, 8, 16, 64 of them
+    bool spec_probe = false;
+    std::vector<std::pair<int, int32_t>> spec;
+    std::vector<float> spec_nll;
+    std::vector<int8_t> spec_kind;            // 0: tree node past the budget, 1: heap candidate, 2: MTP guess
+    int spec_cap = 64;
+    long n_spec_steps = 0, n_spec_hit[6] = {};
 
     std::vector<dnode_t> nodes;
     std::vector<cand_t>  heap;   // min-heap on nll via std::greater
@@ -1837,7 +1895,7 @@ struct drafter_t {
     void heap_push(const cand_t & cnd) { heap.push_back(cnd); std::push_heap(heap.begin(), heap.end(), std::greater<>()); }
     cand_t heap_pop() { std::pop_heap(heap.begin(), heap.end(), std::greater<>()); cand_t x = heap.back(); heap.pop_back(); return x; }
 
-    int add_node(int32_t token, int parent, float nll) {
+    dnode_t make_node(int32_t token, int parent, float nll) const {
         dnode_t nd{token, parent, nll, nodes[parent].pos + 1};
         for (int j = 0; j < mtp_k; ++j) {
             if (nodes[parent].mtp_tok[j] == token) {
@@ -1846,7 +1904,11 @@ struct drafter_t {
                 if (j == 0) nd.guess2 = nodes[parent].mtp_guess2;
             }
         }
-        nodes.push_back(nd);
+        return nd;
+    }
+
+    int add_node(int32_t token, int parent, float nll) {
+        nodes.push_back(make_node(token, parent, nll));
         const int id = (int) nodes.size() - 1;
         tree_nodes.push_back(id);
         if ((int) tree_nodes.size() >= budget) {
@@ -2001,6 +2063,7 @@ struct drafter_t {
             NVTX_PUSH("chain");
             result_t r = forward(net, mem, b, arena_chain[npad], &tm);
             NVTX_POP();
+            n_draft_fwd++;
             push_row(r, 0, root, 0.0f);
             trim_heap();
         }
@@ -2061,6 +2124,74 @@ struct drafter_t {
                 out_nll.push_back(nodes[i].nll);
                 out_top1_lp.push_back(nodes[i].top1_lp);
                 out_id.push_back(i);
+            }
+        }
+        n_out_base = (int) out_tok.size();
+        n_rows += n_out_base;
+        spec.clear();
+        spec_nll.clear();
+        spec_kind.clear();
+        if (extra <= 0 && !spec_probe) return;
+
+        // node < 0: a heap candidate, made a node when taken
+        struct ext_t {
+            float nll; int parent; int32_t token; int node;
+            bool operator>(const ext_t & o) const { return nll > o.nll; }
+        };
+        std::priority_queue<ext_t, std::vector<ext_t>, std::greater<>> q;
+        auto push_guess = [&](int i, int32_t g) {
+            if (extra_mtp_nll >= 0 && g >= 0 && nodes[i].top1 < 0 && !eos.count(nodes[i].token)) {
+                q.push({nodes[i].nll + extra_mtp_nll, i, g, -2});
+            }
+        };
+        if (extra_heap) {
+            for (int i : tree_nodes) if (!index.count(i)) q.push({nodes[i].nll, nodes[i].parent, nodes[i].token, i});
+            for (const cand_t & c : heap) q.push({c.nll, c.parent, c.token, -1});
+        }
+        for (int k = m; k < n_out_base; ++k) push_guess(out_id[k], nodes[out_id[k]].guess);
+        std::set<std::pair<int, int32_t>> taken;   // (parent node, token) of every output node
+        for (int k = root + 1; k < n_out_base; ++k) taken.insert({nodes[out_id[k]].parent, out_tok[k]});
+        double f = 1.0;
+        if (extra_ctx_off > extra_ctx_full && prefix_len > extra_ctx_full) {
+            f = std::max(0.0, (double) (extra_ctx_off - prefix_len) / (extra_ctx_off - extra_ctx_full));
+        }
+        const int max_add = (int) (extra * f);
+        const int max_rows = extra_rows > 0 ? n_out_base + (int) (std::max(0, extra_rows - n_out_base) * f) : std::numeric_limits<int>::max();
+        int added = 0;
+        while (!q.empty() && added < max_add && (int) out_tok.size() < max_rows) {
+            const ext_t e = q.top();
+            q.pop();
+            if (!index.count(e.parent) || !taken.insert({e.parent, e.token}).second) continue;
+            int i = e.node;
+            if (i < 0) {
+                const bool mtp_guess = i == -2;
+                nodes.push_back(make_node(e.token, e.parent, e.nll));
+                i = (int) nodes.size() - 1;
+                if (mtp_guess) {
+                    n_extra_mtp++;
+                    // the guess after a guess is its parent's guess2
+                    if (nodes[e.parent].guess == e.token) nodes[i].guess = nodes[e.parent].guess2;
+                }
+            }
+            index[i] = (int) out_tok.size();
+            out_tok.push_back(e.token);
+            out_par.push_back(index[e.parent]);
+            out_top1.push_back(nodes[i].top1);
+            out_nll.push_back(e.nll);
+            out_top1_lp.push_back(nodes[i].top1_lp);
+            out_id.push_back(i);
+            push_guess(i, nodes[i].guess);
+            added++;
+        }
+        n_extra += added;
+        n_rows += added;
+        while (spec_probe && !q.empty() && (int) spec.size() < spec_cap) {
+            const ext_t e = q.top();
+            q.pop();
+            if (index.count(e.parent) && taken.insert({e.parent, e.token}).second) {
+                spec.push_back({e.parent, e.token});
+                spec_nll.push_back(e.nll);
+                spec_kind.push_back(e.node >= 0 ? 0 : e.node == -1 ? 1 : 2);
             }
         }
     }
@@ -2183,6 +2314,7 @@ struct drafter_t {
         result_t res = forward(net, mem, b, arena_level, &tm);
         NVTX_POP();
         n_level_fwd++;
+        n_draft_fwd++;
         for (const item_t & it : items) {
             const int c = it.node;
             const float parent_nll = nodes[c].slot >= 0 ? nodes[c].nll : INFINITY;
@@ -2404,6 +2536,21 @@ struct args_t {
     // q8_0 suits A (long rows); B's rows are only rank wide, where q8_0's vector kernel idles most threads
     std::string lora_type_a = "keep", lora_type_b = "f16";
     double min_gain = 0.0;
+    int extra = 0;                 // leaves added to the verify only (drafter_t::extra)
+    int extra_rows = 0;
+    // most tree rows a verification can carry: the budget, or with extras up to --extra-rows in all
+    int tree_rows() const {
+        if (extra <= 0) return budget;
+        return extra_rows > 0 ? std::max(budget, std::min(budget + extra, extra_rows)) : budget + extra;
+    }
+    float extra_mtp_nll = 0.5f;
+    bool extra_heap = true;
+    int extra_ctx_full = 0, extra_ctx_off = 0;
+    bool spec_probe = false;
+    std::string spec_dump;
+    // --adapt-temp T: draft at temperature T while the last --adapt-window steps ran below --adapt-tps tok/s
+    float adapt_temp = -1.0f, adapt_tps = 0.0f;
+    int adapt_window = 8;
     bool tree_survey = false;
     std::string dist_dump;
     double accept_ratio = 0.0;     // > 0: measure near-tie misses; < 1: also accept them (not greedy decoding)
@@ -2417,6 +2564,10 @@ struct args_t {
     bool check_serial = false;      // compare with this engine's own token-by-token greedy decoding
     std::string kl_base;            // llama-perplexity --kl-divergence-base file: score the target against it
     int kl_chunks = 0;              // 0: all of the file's chunks
+    std::string kl_text;            // --kl-text: long-context KL against another run of this target (kl_text_eval)
+    std::string kl_write, kl_ref;   // --kl-write: store this run's log-probs; --kl-ref: score against a stored run
+    int kl_rows = 256;              // --kl-rows: rows scored at the end of each -c chunk
+    bool kl_mode() const { return !kl_base.empty() || !kl_text.empty(); }
     std::string bench;              // JSONL of {"name", "prompt", "chat"}: generate each, print totals
     bool mtp = false;               // the draft's MTP block guesses grandchildren (drafter_t::mtp)
     int mtp_k = 1;                  // MTP rows per expanded node (its most likely children)
@@ -2474,6 +2625,17 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--resident-margin") a.resident_margin = std::stoi(next());
         else if (s == "--resident-head") a.resident_head = true;
         else if (s == "--min-gain")     a.min_gain = std::stod(next());
+        else if (s == "--extra")        a.extra = std::stoi(next());
+        else if (s == "--extra-mtp-nll") a.extra_mtp_nll = std::stof(next());
+        else if (s == "--extra-rows")   a.extra_rows = std::stoi(next());
+        else if (s == "--extra-no-heap") a.extra_heap = false;
+        else if (s == "--extra-ctx-full") a.extra_ctx_full = std::stoi(next());
+        else if (s == "--extra-ctx-off")  a.extra_ctx_off = std::stoi(next());
+        else if (s == "--spec-probe")   a.spec_probe = true;
+        else if (s == "--spec-dump")    { a.spec_dump = next(); a.spec_probe = true; }
+        else if (s == "--adapt-temp")   a.adapt_temp = std::stof(next());
+        else if (s == "--adapt-tps")    a.adapt_tps = std::stof(next());
+        else if (s == "--adapt-window") a.adapt_window = std::stoi(next());
         else if (s == "--accept-ratio") a.accept_ratio = std::stod(next());
         else if (s == "--tree-survey")  a.tree_survey = true;
         else if (s == "--dist-dump")    a.dist_dump = next();
@@ -2487,6 +2649,10 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--check-serial") a.check_serial = true;
         else if (s == "--kl-base")      a.kl_base = next();
         else if (s == "--kl-chunks")    a.kl_chunks = std::stoi(next());
+        else if (s == "--kl-text")      a.kl_text = next();
+        else if (s == "--kl-write")     a.kl_write = next();
+        else if (s == "--kl-ref")       a.kl_ref = next();
+        else if (s == "--kl-rows")      a.kl_rows = std::stoi(next());
         else if (s == "--bench")        a.bench = next();
         else if (s == "--mtp")          a.mtp = true;
         else if (s == "--mtp-k")        a.mtp_k = std::stoi(next());
@@ -2565,6 +2731,10 @@ struct gen_t {
     double t_prefill = 0, t_gen = 0, t_draft = 0, t_target = 0, spec_len = 0;
     int steps = 0;
     long accepted = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0, n_path_hit = 0, n_leaf = 0;
+    long n_extra_acc = 0;        // --extra: accepted tokens that were extra leaves
+    long n_tree_rows = 0;        // tree rows verified (chain excluded), over all steps
+    long n_draft_fwd = 0;        // draft forwards (chain and level), over all steps
+    long n_adapt = 0;            // --adapt-temp: steps drafted at the adapted temperature
     bool context_full = false;   // stopped because the next tree would not fit in n_ctx
     bool stopped = false;        // the token callback asked to stop
     int n_reused = 0;            // prompt tokens restored from a prefix checkpoint instead of prefilled
@@ -2688,7 +2858,7 @@ struct engine_t {
             fprintf(stderr, "draft: skipping %d of %d decoder layers (%s)\n", n_skip, dnet->hp.n_layer, args.draft_skip.c_str());
         }
         if (args.residual) {
-            if (self_draft || !args.lora.empty()) DIE("--residual needs -md (the residual's base) and no --lora");
+            if (self_draft) DIE("--residual needs -md (the residual's base)");
             std::unordered_map<std::string, ggml_tensor *> by_name;
             for (const auto & [name, t] : draft.m().tensors_by_name) by_name[name] = t;
             const std::regex mats(std::string("^blk\\.[0-9]+\\.") + STREAMED_MATS + "$");
@@ -2729,7 +2899,8 @@ struct engine_t {
             dnet->lora = &lora;
         }
         if (!args.draft_vocab.empty()) {
-            if (self_draft || dnet->lora) DIE("--draft-vocab needs -md and no --lora");
+            // the cut head replaces the draft's lm_head, so a LoRA on the head would be dropped silently
+            if (self_draft || (dnet->lora && dnet->lora->ab.count(dnet->m().output->name))) DIE("--draft-vocab needs -md and no LoRA on the lm_head");
             std::ifstream f(args.draft_vocab);
             if (!f) DIE("cannot open %s", args.draft_vocab.c_str());
             std::vector<int32_t> ids;
@@ -2802,6 +2973,8 @@ struct engine_t {
                 ggml_backend_buffer_get_size(mem.buf) / 1073741824.0, mem.n_ctx, mem.n_pool, ggml_type_name(mem.type_k),
                 ggml_type_name(mem.type_v), mem.bytes_kv / 1048576.0, args.pool_type.c_str(), mem.bytes_pool / 1048576.0,
                 mem.mtp_buf ? ggml_backend_buffer_get_size(mem.mtp_buf) / 1048576.0 : 0.0);
+        if (mem.rot_k || mem.rot_v) fprintf(stderr, "cache: Hadamard rotation K %d, V %d\n",
+                                            mem.rot_k ? (int) mem.rot_k->ne[0] : 0, mem.rot_v ? (int) mem.rot_v->ne[0] : 0);
 
         vocab = llama_model_get_vocab(target.lm);
 
@@ -2829,10 +3002,11 @@ struct engine_t {
                         budget / 1048576.0);
             }
             if (!args.kl_base.empty()) streamer->n_full = std::max(512, args.n_ctx / 2);  // a chunk scores n_ctx - 1 - n_ctx/2 rows
-            else if (args.accept_ratio > 0 || !args.dist_dump.empty()) streamer->n_full = std::max(args.chunk, args.budget + args.depth + 2);  // prefill rows too
+            else if (!args.kl_text.empty()) streamer->n_full = args.kl_rows;
+            else if (args.accept_ratio > 0 || !args.dist_dump.empty()) streamer->n_full = std::max(args.chunk, args.tree_rows() + args.depth + 2);  // prefill rows too
             if (args.residual_head) streamer->head_base = draft.m().output;
             if (sampling() && (args.top_k > 0 || args.temp == 0)) streamer->cand_max = std::max(args.top_k, args.sampling ? args.max_top_k : 0);
-            streamer->init(gpu_dev, args.slots, std::max({args.chunk, args.budget + args.depth + 2, args.kl_base.empty() ? 0 : args.n_ctx}), args.resident, budget);  // --kl-base forwards a whole chunk
+            streamer->init(gpu_dev, args.slots, std::max({args.chunk, args.tree_rows() + args.depth + 2, args.kl_base.empty() ? 0 : args.n_ctx, args.kl_rows}), args.resident, budget);  // --kl-base forwards a whole chunk
             tgt->streamer = streamer.get();
         }
         if (args.accept_ratio > 0 && !streamer) DIE("--accept-ratio needs --stream");
@@ -2843,15 +3017,27 @@ struct engine_t {
             g_dist_h = fopen((args.dist_dump + ".h.bin").c_str(), "wb");
             if (!g_dist_h) DIE("cannot write %s.h.bin", args.dist_dump.c_str());
         }
-        if (!args.kl_base.empty()) {
+        if (args.kl_mode()) {
             // the KL evaluation needs only the target, and its streamer sized for it
-            if (!streamer) DIE("--kl-base needs --stream");
+            if (!streamer) DIE("--kl-base and --kl-text need --stream");
             set_sampling(defaults);
             return;
         }
         drf.reset(new drafter_t{*dnet, mem, args.budget, args.depth, args.width, args.topk, {}, {}, {}, {}});
         for (int t = 0; t < llama_vocab_n_tokens(vocab); ++t) if (llama_vocab_is_eog(vocab, t)) drf->eos.insert(t);
         drf->min_gain = args.min_gain;
+        drf->extra = args.extra;
+        drf->extra_rows = args.extra_rows;
+        drf->extra_mtp_nll = args.extra_mtp_nll;
+        drf->extra_heap = args.extra_heap;
+        drf->extra_ctx_full = args.extra_ctx_full;
+        drf->extra_ctx_off = args.extra_ctx_off;
+        drf->spec_probe = args.spec_probe;
+        if (!args.spec_dump.empty()) {
+            drf->spec_cap = 256;
+            g_spec = fopen(args.spec_dump.c_str(), "w");
+            if (!g_spec) DIE("cannot write %s", args.spec_dump.c_str());
+        }
         drf->mtp = args.mtp;
         drf->mtp_k = args.mtp_k;
         drf->mtp_len = args.mtp_len;
@@ -2996,6 +3182,9 @@ struct engine_t {
         drf->n_orphan_pops = 0;
         drf->tm = {};
         drf->n_guess = drf->n_guess_hit = drf->n_guess_top1 = drf->n_level_fwd = drf->n_level_nodes = 0;
+        drf->n_extra = drf->n_extra_mtp = drf->n_rows = 0;
+        drf->n_spec_steps = 0;
+        std::fill(std::begin(drf->n_spec_hit), std::end(drf->n_spec_hit), 0);
         drf->n_guess2 = drf->n_guess2_hit = drf->n_guess2_top1 = 0;
         const double t0 = now_s();
         std::vector<float> prompt_h;
@@ -3025,18 +3214,28 @@ struct engine_t {
 
         int prefix_len = (int) prompt.size();
         std::vector<int32_t> chain = {first};
+        std::deque<std::pair<double, double>> adapt_hist;   // --adapt-temp: (tokens, seconds) of the last steps
         std::vector<int32_t> & out = g.out;
         out = {first};
         if (args.verbose) fprintf(stderr, "%s", piece(vocab, first).c_str());
         if (on_tokens && !on_tokens(out.data(), 1)) g.stopped = true;
         const double t1 = now_s();
         while (!g.stopped && (int) out.size() < p.n_gen && !drf->eos.count(out.back())) {
-            if (prefix_len + (int) chain.size() + std::max(args.budget, (args.depth - 1) * drf->rows_per_level()) + 2 > mem.n_ctx) {
+            if (prefix_len + (int) chain.size() + std::max(args.tree_rows(), (args.depth - 1) * drf->rows_per_level()) + 2 > mem.n_ctx) {
                 if (args.verbose || !on_tokens) fprintf(stderr, "\ncontext full\n");
                 g.context_full = true;
                 break;
             }
+            if (args.adapt_temp > 0) {
+                // the window's tok/s (draft + verify time); the request's temperature until it has 2 steps
+                double wt = 0, wn = 0;
+                for (const auto & h : adapt_hist) { wn += h.first; wt += h.second; }
+                const bool slow = adapt_hist.size() >= 2 && wn < args.adapt_tps * wt;
+                g_draft_temp = slow ? args.adapt_temp : p.draft_temp;
+                g.n_adapt += slow;
+            }
             const double a = now_s();
+            const long fwd0 = drf->n_draft_fwd;
             std::vector<int32_t> tree_tok;
             std::vector<int> tree_par;
             std::vector<int32_t> top1;
@@ -3228,11 +3427,40 @@ struct engine_t {
             g.t_draft += b - a;
             g.t_target += c - b;
             g.accepted += (long) path.size();
+            g.n_tree_rows += (long) (tree_tok.size() - chain_len);
+            g.n_draft_fwd += drf->n_draft_fwd - fwd0;
+            for (int n : path) g.n_extra_acc += n >= drf->n_out_base;
+            if (drf->spec_probe) {
+                const std::pair<int, int32_t> reached = {drf->out_id[path.empty() ? (int) chain_len - 1 : path.back()], bonus};
+                const int r = (int) (std::find(drf->spec.begin(), drf->spec.end(), reached) - drf->spec.begin());
+                const int lim[6] = {1, 2, 4, 8, 16, 64};
+                drf->n_spec_steps++;
+                for (int j = 0; j < 6; ++j) drf->n_spec_hit[j] += r < lim[j];
+                if (g_spec) {
+                    // candidate: nll, kind, depth below the root, parent's nll, parent's top-1 prob (-1: a leaf)
+                    const auto & nd = drf->nodes;
+                    const int rp = nd[drf->root].pos;
+                    nlohmann::json c = nlohmann::json::array();
+                    for (size_t k = 0; k < drf->spec.size(); ++k) {
+                        const dnode_t & pn = nd[drf->spec[k].first];
+                        c.push_back({drf->spec_nll[k], drf->spec_kind[k], pn.pos - rp + 1, pn.nll, pn.top1 >= 0 ? exp(pn.top1_lp) : -1.0});
+                    }
+                    double expect = 0;
+                    for (size_t i = chain_len; i < tree_tok.size(); ++i) expect += exp(-drf->out_nll[i]);
+                    const dnode_t & en = nd[reached.first];
+                    const nlohmann::json rec = {{"name", dist_name}, {"step", g.steps}, {"acc", path.size()}, {"rows", tree_tok.size() - chain_len},
+                        {"expect", expect}, {"r", r < (int) drf->spec.size() ? r : -1}, {"end_depth", en.pos - rp}, {"end_expanded", en.top1 >= 0},
+                        {"end_guess", en.guess >= 0}, {"c", c}};
+                    fprintf(g_spec, "%s\n", rec.dump().c_str());
+                }
+            }
             if (args.verbose) {
                 fprintf(stderr, "\n  [step %d: %zu tree nodes, accepted %zu, draft %.0f ms, target %.0f ms]\n",
                         g.steps, tree_tok.size() - chain_len, path.size(), (b - a) * 1e3, (c - b) * 1e3);
             }
             const size_t n_new = std::min(out.size(), (size_t) p.n_gen) - std::min(n_before, (size_t) p.n_gen);
+            adapt_hist.push_back({(double) (out.size() - n_before), c - a});
+            if ((int) adapt_hist.size() > args.adapt_window) adapt_hist.pop_front();
             if (on_tokens && n_new > 0 && !on_tokens(out.data() + n_before, n_new)) g.stopped = true;
         }
         g.t_gen = now_s() - t1;
