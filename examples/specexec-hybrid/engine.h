@@ -48,6 +48,8 @@
 #include <functional>
 #include <deque>
 #include <map>
+#include <mutex>
+#include <condition_variable>
 #include <queue>
 #include <set>
 #include <numeric>
@@ -241,7 +243,7 @@ struct noise_t {
     float T = 0.0f;
     uint64_t seed = 0;
     int V = 0;
-    long n_rows = 0;
+    long n_rows = 0, n_ahead = 0;   // columns uploaded, and of those made ahead by the worker
     double t_fill = 0;
 
     void init(float T_, uint64_t seed_, int V_) { T = T_; seed = seed_; V = V_; }
@@ -280,7 +282,10 @@ static int32_t sample_kept(const std::vector<std::pair<float, int32_t>> & c, int
     return best;
 }
 
-// one net's copy of the noise in VRAM, [n, R] f32, row j of a column for token order[j] (the draft's cut head)
+// one net's copy of the noise in VRAM, [n, R] f32, row j of a column for token order[j] (the draft's cut head).
+// A column is ~100k hashes and logs (~0.5 ms with 8 threads) and is needed the first time a forward reaches its
+// position, with the GPU idle; positions grow within a request, so a worker thread makes the next ones while
+// the GPU computes and slots() mostly only uploads
 struct noise_tab_t {
     ggml_context *        ctx = nullptr;
     ggml_backend_buffer_t buf = nullptr;
@@ -288,6 +293,68 @@ struct noise_tab_t {
     std::vector<int32_t>  order;
     std::vector<int64_t>  dev_pos;
     std::vector<float>    tmp;
+
+    static constexpr int AHEAD = 12;           // positions made ahead of the furthest one used
+    std::mutex mu;
+    std::condition_variable cv;
+    std::thread worker;
+    bool stop = false;
+    noise_t want;                              // seed and T of the request being served
+    int64_t want_lo = 0, want_hi = -1;         // make [want_lo, want_hi]
+    struct col_t { uint64_t seed; float T; std::vector<float> v; };
+    std::map<int64_t, col_t> ready;
+
+    ~noise_tab_t() {
+        if (worker.joinable()) {
+            { std::lock_guard<std::mutex> l(mu); stop = true; }
+            cv.notify_all();
+            worker.join();
+        }
+    }
+
+    void fill(const noise_t & nz, int64_t p, float * out, int nt) const {
+        const int n = (int) tab->ne[0];
+        auto run = [&](int k) {
+            for (int j = (int) ((int64_t) n * k / nt); j < (int) ((int64_t) n * (k + 1) / nt); ++j) out[j] = nz.at(p, order.empty() ? j : order[j]);
+        };
+        if (nt == 1) { run(0); return; }
+        std::vector<std::thread> th;
+        for (int k = 0; k < nt; ++k) th.emplace_back(run, k);
+        for (auto & t : th) t.join();
+    }
+
+    void work() {
+        std::unique_lock<std::mutex> l(mu);
+        while (true) {
+            cv.wait(l, [&] { return stop || next_missing() >= 0; });
+            if (stop) return;
+            const int64_t p = next_missing();
+            const noise_t nz = want;
+            l.unlock();
+            std::vector<float> v(tab->ne[0]);
+            fill(nz, p, v.data(), 2);
+            l.lock();
+            if (nz.seed == want.seed && nz.T == want.T) ready[p] = {nz.seed, nz.T, std::move(v)};
+        }
+    }
+    // the lowest wanted position neither made nor on the GPU (call with mu held), or -1
+    int64_t next_missing() const {
+        for (int64_t p = want_lo; p <= want_hi; ++p) {
+            auto it = ready.find(p);
+            if (it != ready.end() && it->second.seed == want.seed && it->second.T == want.T) continue;
+            if (dev_pos[p % noise_t::R] == p && dev_seed == want.seed && dev_T == want.T) continue;
+            return p;
+        }
+        return -1;
+    }
+    uint64_t dev_seed = 0;
+    float dev_T = 0.0f;
+    // every column stale (a request with other noise)
+    void clear() {
+        std::lock_guard<std::mutex> l(mu);
+        dev_pos.assign(dev_pos.size(), -1);
+        ready.clear();
+    }
 
     void init(int n, const std::vector<int32_t> & order_, ggml_backend_buffer_type_t buft) {
         order = order_;
@@ -297,6 +364,7 @@ struct noise_tab_t {
         buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
         if (!buf) DIE("--temp: cannot allocate the noise table");
         dev_pos.assign(noise_t::R, -1);
+        if (!worker.joinable()) worker = std::thread([this] { work(); });
     }
     // each position's column, uploaded if stale; all of them must fit in the ring together. Rows more than R - 1
     // behind the newest are clamped to the window's start: they are padding (a level's dummy rows at position 0)
@@ -307,23 +375,28 @@ struct noise_tab_t {
         for (int64_t & p : pos) p = std::max(p, mx - (noise_t::R - 1));
         const int n = (int) tab->ne[0];
         std::vector<int32_t> s(pos.size());
+        std::unique_lock<std::mutex> l(mu);
+        if (dev_seed != g_noise.seed || dev_T != g_noise.T) {   // a new request's noise: every column is stale
+            dev_pos.assign(noise_t::R, -1);
+            dev_seed = g_noise.seed;
+            dev_T = g_noise.T;
+        }
         for (size_t i = 0; i < pos.size(); ++i) {
             const int slot = (int) (pos[i] % noise_t::R);
             if (dev_pos[slot] != pos[i]) {
                 const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                tmp.resize(n);
-                const int64_t p = pos[i];
-                const int nt = 8;
-                std::vector<std::thread> th;
-                for (int k = 0; k < nt; ++k) {
-                    th.emplace_back([&, k]() {
-                        for (int j = (int) ((int64_t) n * k / nt); j < (int) ((int64_t) n * (k + 1) / nt); ++j) {
-                            tmp[j] = g_noise.at(p, order.empty() ? j : order[j]);
-                        }
-                    });
+                auto it = ready.find(pos[i]);
+                if (it != ready.end() && it->second.seed == g_noise.seed && it->second.T == g_noise.T) {
+                    ggml_backend_tensor_set(tab, it->second.v.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
+                    ready.erase(it);
+                    g_noise.n_ahead++;
+                } else {
+                    l.unlock();
+                    tmp.resize(n);
+                    fill(g_noise, pos[i], tmp.data(), 8);
+                    l.lock();
+                    ggml_backend_tensor_set(tab, tmp.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
                 }
-                for (auto & t : th) t.join();
-                ggml_backend_tensor_set(tab, tmp.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
                 dev_pos[slot] = pos[i];
                 g_noise.n_rows++;
                 g_noise.t_fill += std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t0;
@@ -331,15 +404,40 @@ struct noise_tab_t {
             s[i] = slot;
         }
         for (size_t i = 0; i < pos.size(); ++i) if (dev_pos[s[i]] != pos[i]) DIE("--temp: one forward spans more than %d positions", noise_t::R);
+        // what the next forwards will reach; columns for older positions are no longer wanted
+        want = g_noise;
+        want_lo = mx + 1;
+        want_hi = mx + AHEAD;
+        for (auto it = ready.begin(); it != ready.end();) {
+            it = (it->first < mx - (noise_t::R - 1) || it->second.seed != want.seed || it->second.T != want.T) ? ready.erase(it) : std::next(it);
+        }
+        l.unlock();
+        cv.notify_one();
         return s;
     }
 };
+
+// --elastic: weights the streamer split by rows over several cache tails. A placeholder (no data) stands for
+// the whole matrix in `staged`; its product is the parts' products stacked
+static std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> g_split;
+
+static ggml_tensor * mul_w(ggml_context * ctx, ggml_tensor * w, ggml_tensor * x) {
+    auto it = g_split.find(w);
+    if (it == g_split.end()) return ggml_mul_mat(ctx, w, x);
+    ggml_tensor * y = nullptr;
+    for (ggml_tensor * part : it->second) {
+        ggml_tensor * yp = ggml_mul_mat(ctx, part, x);
+        y = y ? ggml_concat(ctx, y, yp, 0) : yp;
+    }
+    return y;
+}
 
 struct net_t {
     llama_model *        lm   = nullptr;
     lora_t *             lora = nullptr;
     hparams_t            hp;
     ggml_backend_sched_t sched = nullptr;
+    const void * sched_graph = nullptr;   // the cached forward graph the scheduler holds allocated (graph_cache_t)
 
     const llama_model & m() const { return *lm; }
 
@@ -357,7 +455,7 @@ struct net_t {
     // w x (+ the LoRA delta of w); `wc` is the tensor actually multiplied, w or its staged copy.
     // use_lora false: the bare product, which is what a --residual target adds (the LoRA is the draft's alone)
     ggml_tensor * mm(ggml_context * ctx, ggml_tensor * w, ggml_tensor * wc, ggml_tensor * x, bool use_lora = true) const {
-        ggml_tensor * y = ggml_mul_mat(ctx, wc, x);
+        ggml_tensor * y = mul_w(ctx, wc, x);
         if (base) {
             auto bt = base_w.find(w);
             if (bt != base_w.end()) y = ggml_add(ctx, y, base->mm(ctx, bt->second, bt->second, x, false));
@@ -450,7 +548,7 @@ struct net_t {
         std::vector<ggml_tensor *> ys;
         int64_t off = 0;
         for (size_t i = 0; i < ws.size(); ++i) {
-            ys.push_back(F ? ggml_view_2d(ctx, F, ws[i]->ne[1], n, F->nb[1], off * sizeof(float)) : ggml_mul_mat(ctx, wcs[i], x));
+            ys.push_back(F ? ggml_view_2d(ctx, F, ws[i]->ne[1], n, F->nb[1], off * sizeof(float)) : mul_w(ctx, wcs[i], x));
             off += ws[i]->ne[1];
         }
         if (base && base_w.count(ws[0])) {
@@ -1016,10 +1114,12 @@ static mtp_inputs_t mtp_inputs(ggml_context * c, const memory_t & mem, const std
     m.sh.n = n;
     m.sh.n_kv = kv_width(hi, mem.n_mtp);   // bucketed, as in shape_of
     GGML_ASSERT(hi <= mem.n_mtp);
-    auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
-    m.in.pos    = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
-    m.in.kv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, n));
-    m.in.mask   = input(ggml_new_tensor_2d(c, GGML_TYPE_F16, m.sh.n_kv, n));
+    if (c) {   // nullptr: only the host values, for a cached graph
+        auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
+        m.in.pos    = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
+        m.in.kv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, n));
+        m.in.mask   = input(ggml_new_tensor_2d(c, GGML_TYPE_F16, m.sh.n_kv, n));
+    }
     m.pos.assign(4 * n, 0);
     for (int i = 0; i < n; ++i) m.pos[i] = m.pos[n + i] = m.pos[2 * n + i] = pos[i];
     m.kv_idx.assign(cell.begin(), cell.end());
@@ -1045,6 +1145,23 @@ static constexpr int HEAD_CHUNK  = 128;   // rows per lm_head chunk when only th
 
 struct timing_t { double build = 0, alloc = 0, compute = 0; int calls = 0; };
 
+// a forward's graph kept for the next call of the same shape: building it (~1.1 ms for the draft) and
+// allocating it in the scheduler (~0.5 ms) leave the GPU idle, and level forwards repeat one shape. Every
+// value of a batch reaches the graph through its inputs, so equal keys mean equal graphs. The allocation
+// is reused only while the scheduler still holds it (net_t::sched_graph); --no-graph-cache: rebuild always
+static bool g_graph_cache = true;
+struct graph_cache_t {
+    std::vector<uint8_t> arena;
+    std::vector<int64_t> key;
+    ggml_context * c = nullptr;
+    ggml_cgraph * gf = nullptr;
+    ggml_tensor * tok = nullptr, * nidx = nullptr, * mtp_hidx = nullptr, * x = nullptr;
+    ggml_tensor * top_ids = nullptr, * top_lp = nullptr, * mtp_tok = nullptr, * mtp_guess = nullptr, * mtp_guess2 = nullptr;
+    inputs_t in, mtp_in, mtp_in2;
+    std::vector<ggml_tensor *> outs;
+    long n_reused = 0, n_built = 0;
+};
+
 static ggml_context * arena_ctx(std::vector<uint8_t> & arena, int max_nodes) {
     const size_t size = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
     if (arena.size() < size) arena.resize(size);
@@ -1053,30 +1170,18 @@ static ggml_context * arena_ctx(std::vector<uint8_t> & arena, int max_nodes) {
 }
 
 // the whole model as one graph through the scheduler (the draft, or a resident target).
-// `arena` holds the graph's tensors: the CUDA backend keys its captured graphs by the first node's
-// address, so a forward rebuilt in the same arena with the same shapes replays its CUDA graph
-static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, std::vector<uint8_t> & arena, timing_t * tm = nullptr) {
+// `gc.arena` holds the graph's tensors: the CUDA backend keys its captured graphs by the first node's
+// address, so a forward rebuilt in the same arena with the same shapes replays its CUDA graph; with the
+// graph cache the same graph is kept and only its inputs are uploaded again
+static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, graph_cache_t & gc, timing_t * tm = nullptr) {
     const hparams_t & hp = net.hp;
     const llama_model & M = net.m();
     const shape_t sh = shape_of(b, mem);
     const int n = sh.n, nr = sh.nr;
 
     const double t0 = now_s();
-    ggml_context * c = arena_ctx(arena, GRAPH_MAX);
-    ggml_cgraph * gf = ggml_new_graph_custom(c, GRAPH_MAX, false);
-
-    inputs_t in;
-    auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
-    ggml_tensor * tok = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, n));
-    in.pos      = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
-    in.kv_idx   = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, n));
-    in.mask     = input(ggml_new_tensor_2d(c, GGML_TYPE_F16, sh.n_kv, n));
-    in.tree     = input(ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, n));
-    in.conv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
-    in.rows     = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, nr));
-    // --temp: noise columns for each row's next position, and the MTP guesses' (+2, +3)
+    // host-side values the inputs take, for a new graph or a cached one
     std::vector<int32_t> nslot;
-    ggml_tensor * nidx = nullptr, * nidx2 = nullptr, * nidx3 = nullptr;
     int n_n2 = 0, n_n3 = 0;
     if (net.noise) {
         std::vector<int64_t> np;
@@ -1087,6 +1192,58 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
             if (!b.mtp_cell2.empty()) { n_n3 = nr; for (int r = 0; r < nr; ++r) np.push_back(b.pos[b.rows[r]] + 3); }
         }
         nslot = net.noise->slots(np);
+    }
+    mtp_inputs_t mi, mi2;
+    std::vector<int32_t> hidx;
+    if (!b.mtp_cell.empty()) {
+        const int K = b.mtp_k;
+        GGML_ASSERT((int) b.mtp_cell.size() == K * nr);
+        std::vector<int> mpos(K * nr);
+        for (int r = 0; r < nr; ++r) for (int j = 0; j < K; ++j) { mpos[r * K + j] = b.pos[b.rows[r]] + 1; hidx.push_back(r); }
+        mi = mtp_inputs(nullptr, mem, mpos, b.mtp_cell, b.mtp_prefix, b.mtp_visible);
+        if (!b.mtp_cell2.empty()) {
+            GGML_ASSERT(K == 1 && (int) b.mtp_cell2.size() == nr);
+            std::vector<int> mpos2(nr);
+            for (int r = 0; r < nr; ++r) mpos2[r] = b.pos[b.rows[r]] + 2;
+            mi2 = mtp_inputs(nullptr, mem, mpos2, b.mtp_cell2, b.mtp_prefix, b.mtp_visible2);
+        }
+    }
+    // everything that decides the graph's structure, and the tensors it captures that can be replaced
+    const std::vector<int64_t> key = {sh.n, sh.n_kv, sh.n_out, sh.n_src, sh.n_stack, sh.nr, sh.to_pool, b.topk, b.mtp_k,
+        (int64_t) b.mtp_cell.size(), (int64_t) b.mtp_cell2.size(), mi.sh.n_kv, mi2.sh.n_kv, (int64_t) nslot.size(),
+        g_noise.cand(), g_noise.dtop_k, g_dist != nullptr, (int64_t) (intptr_t) net.out(), (int64_t) (intptr_t) net.lora,
+        (int64_t) (intptr_t) (net.noise ? net.noise->tab : nullptr)};
+    const bool reuse = g_graph_cache && gc.c && gc.key == key && net.sched_graph == &gc;
+
+    ggml_context * c = nullptr;
+    ggml_cgraph * gf = nullptr;
+    inputs_t in;
+    ggml_tensor * tok = nullptr, * nidx = nullptr, * x = nullptr, * mtp_hidx = nullptr;
+    std::vector<ggml_tensor *> outs;
+    ggml_tensor * top_ids = nullptr, * top_lp = nullptr;
+    ggml_tensor * mtp_tok = nullptr, * mtp_guess = nullptr, * mtp_guess2 = nullptr;
+    if (reuse) {
+        c = gc.c; gf = gc.gf; in = gc.in; tok = gc.tok; nidx = gc.nidx; x = gc.x; mtp_hidx = gc.mtp_hidx; outs = gc.outs;
+        top_ids = gc.top_ids; top_lp = gc.top_lp; mtp_tok = gc.mtp_tok; mtp_guess = gc.mtp_guess; mtp_guess2 = gc.mtp_guess2;
+        mi.in = gc.mtp_in; mi2.in = gc.mtp_in2;
+        gc.n_reused++;
+    } else {
+    if (net.sched_graph) { ggml_backend_sched_reset(net.sched); net.sched_graph = nullptr; }
+    if (gc.c) { ggml_free(gc.c); gc.c = nullptr; }
+    c = arena_ctx(gc.arena, GRAPH_MAX);
+    gf = ggml_new_graph_custom(c, GRAPH_MAX, false);
+
+    auto input = [&](ggml_tensor * t) { ggml_set_input(t); return t; };
+    tok = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, n));
+    in.pos      = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
+    in.kv_idx   = input(ggml_new_tensor_1d(c, GGML_TYPE_I64, n));
+    in.mask     = input(ggml_new_tensor_2d(c, GGML_TYPE_F16, sh.n_kv, n));
+    in.tree     = input(ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, n));
+    in.conv_idx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, 4 * n));
+    in.rows     = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, nr));
+    // --temp: noise columns for each row's next position, and the MTP guesses' (+2, +3)
+    ggml_tensor * nidx2 = nullptr, * nidx3 = nullptr;
+    if (net.noise) {
         nidx = input(ggml_new_tensor_1d(c, GGML_TYPE_I32, (int64_t) nslot.size()));
         if (n_n2) nidx2 = ggml_view_1d(c, nidx, n_n2, (size_t) nr * sizeof(int32_t));
         if (n_n3) nidx3 = ggml_view_1d(c, nidx, n_n3, (size_t) (nr + n_n2) * sizeof(int32_t));
@@ -1105,15 +1262,14 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         }
     }
 
-    ggml_tensor * x = ggml_get_rows(c, M.tok_embd, tok);
+    x = ggml_get_rows(c, M.tok_embd, tok);
     for (int il = 0; il < hp.n_layer; ++il) {
         if (&net == g_skip_net && g_draft_skip[il]) continue;
         x = build_layer(c, gf, net, mem, il, x, in, sh, nullptr);
     }
     x = ggml_get_rows(c, rms(c, x, M.output_norm, hp.eps), in.rows);           // [n_embd, nr]
 
-    std::vector<ggml_tensor *> outs;
-    ggml_tensor * top_ids = nullptr, * top_lp = nullptr, * probs = nullptr;
+    ggml_tensor * probs = nullptr;
     ggml_tensor * mtp_src = nullptr;   // what the MTP block's token is the argmax / top-k of
     if (b.topk == 0) {
         for (int r0 = 0; r0 < nr; r0 += HEAD_CHUNK) {
@@ -1147,16 +1303,14 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         ggml_build_forward_expand(gf, top_lp);
         if (g_dist) ggml_set_output(x);
     }
-    ggml_tensor * mtp_tok = nullptr, * mtp_guess = nullptr, * mtp_guess2 = nullptr;
-    mtp_inputs_t mi, mi2;
-    ggml_tensor * mtp_hidx = nullptr;
-    std::vector<int32_t> hidx;
     if (!b.mtp_cell.empty()) {
         const int K = b.mtp_k;
-        GGML_ASSERT(probs && (int) b.mtp_cell.size() == K * nr);
-        std::vector<int> mpos(K * nr);
-        for (int r = 0; r < nr; ++r) for (int j = 0; j < K; ++j) { mpos[r * K + j] = b.pos[b.rows[r]] + 1; hidx.push_back(r); }
-        mi = mtp_inputs(c, mem, mpos, b.mtp_cell, b.mtp_prefix, b.mtp_visible);
+        GGML_ASSERT(probs);
+        {
+            std::vector<int> mpos(K * nr);
+            for (int r = 0; r < nr; ++r) for (int j = 0; j < K; ++j) mpos[r * K + j] = b.pos[b.rows[r]] + 1;
+            mi.in = mtp_inputs(c, mem, mpos, b.mtp_cell, b.mtp_prefix, b.mtp_visible).in;
+        }
         ggml_tensor * hx = x;
         if (K == 1) {
             mtp_tok = net.tok_of(c, ggml_argmax(c, mtp_src));                          // [nr]
@@ -1172,19 +1326,26 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         ggml_build_forward_expand(gf, mtp_guess);
         if (!b.mtp_cell2.empty()) {
             // as stock llama.cpp chains it: the block's normed output stands in for the hidden state
-            GGML_ASSERT(K == 1 && (int) b.mtp_cell2.size() == nr);
             std::vector<int> mpos2(nr);
             for (int r = 0; r < nr; ++r) mpos2[r] = b.pos[b.rows[r]] + 2;
-            mi2 = mtp_inputs(c, mem, mpos2, b.mtp_cell2, b.mtp_prefix, b.mtp_visible2);
+            mi2.in = mtp_inputs(c, mem, mpos2, b.mtp_cell2, b.mtp_prefix, b.mtp_visible2).in;
             ggml_tensor * hm2 = mtp_block(c, gf, net, mem, hm, mtp_guess, mi2.in, mi2.sh);
             mtp_guess2 = net.tok_of(c, ggml_argmax(c, noised(net.mm(c, M.output, net.out(), hm2), nidx3)));
             ggml_set_output(mtp_guess2);
             ggml_build_forward_expand(gf, mtp_guess2);
         }
     }
+    gc.c = c; gc.gf = gf; gc.key = key; gc.in = in; gc.tok = tok; gc.nidx = nidx; gc.x = x; gc.mtp_hidx = mtp_hidx; gc.outs = outs;
+    gc.top_ids = top_ids; gc.top_lp = top_lp; gc.mtp_tok = mtp_tok; gc.mtp_guess = mtp_guess; gc.mtp_guess2 = mtp_guess2;
+    gc.mtp_in = mi.in; gc.mtp_in2 = mi2.in;
+    gc.n_built++;
+    }
     const double t1 = now_s();
 
-    if (!ggml_backend_sched_alloc_graph(net.sched, gf)) DIE("graph allocation failed");
+    if (!reuse) {
+        if (!ggml_backend_sched_alloc_graph(net.sched, gf)) DIE("graph allocation failed");
+        net.sched_graph = &gc;
+    }
     const double t2 = now_s();
 
     upload(tok, b.tok);
@@ -1256,8 +1417,12 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, st
         ggml_backend_tensor_get(mtp_guess2, r.mtp_guess2.data(), 0, ggml_nbytes(mtp_guess2));
     }
     const double t3 = now_s();
-    ggml_backend_sched_reset(net.sched);
-    ggml_free(c);
+    if (!g_graph_cache) {
+        ggml_backend_sched_reset(net.sched);
+        net.sched_graph = nullptr;
+        ggml_free(c);
+        gc.c = nullptr;
+    }
     if (tm) { tm->build += t1 - t0; tm->alloc += t2 - t1; tm->compute += t3 - t2; tm->calls++; }
     return r;
 }
@@ -1285,6 +1450,21 @@ struct streamer_t {
     std::vector<int>           copied, slot_of;
     std::vector<ggml_backend_buffer_t> slots;
     ggml_backend_buffer_t              resident_buf = nullptr;
+    // every unit's streamed pieces, with a device tensor per slot (src: the layer's host tensor, the key
+    // of `staged`; nullptr for a head chunk)
+    struct spiece_t { const ggml_tensor * src; const void * host; size_t bytes; std::vector<ggml_tensor *> dev; };
+    std::vector<std::vector<spiece_t>> all;
+    std::vector<bool> static_res;               // --resident layers: in resident_buf for good
+    // --elastic: layers whose weights sit in the cache's unused cells (the tail of every attention
+    // layer's K and V, past what the sequence can reach), each piece's tensor in tail_dev
+    std::vector<bool> tail_on;
+    std::vector<std::vector<ggml_tensor *>> tail_dev;
+    std::vector<std::vector<std::vector<ggml_tensor *>>> tail_parts;   // each piece's row parts
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> tail_split;   // this layout's entries in g_split
+    ggml_context * tctx = nullptr;
+    int tail_bound = -1;                         // the cell bound the current tail layout was made for
+    int tail_lo = INT_MAX;                       // lowest cell holding a weight (INT_MAX: none)
+    int n_tail = 0;
     std::vector<ggml_backend_event_t>  ev_copied, ev_free;
     ggml_context * wctx = nullptr;
 
@@ -1345,7 +1525,7 @@ struct streamer_t {
         size_t resident_bytes = 0;
         for (int il : res) { is_res[il] = true; resident_bytes += layer_bytes[il]; }
 
-        ggml_init_params ip = { ggml_tensor_overhead() * (hp.n_layer * 16 + n_chunks + 8), nullptr, true };
+        ggml_init_params ip = { ggml_tensor_overhead() * (hp.n_layer * 16 + n_chunks + 8) * (n_slots + 2), nullptr, true };
         wctx = ggml_init(ip);
         for (int s = 0; s < n_slots; ++s) {
             slots.push_back(ggml_backend_buft_alloc_buffer(buft, slot_size));
@@ -1357,31 +1537,33 @@ struct streamer_t {
             resident_buf = ggml_backend_buft_alloc_buffer(buft, resident_bytes);
             if (!resident_buf) DIE("cannot allocate %.0f MiB for resident layers", resident_bytes / 1048576.0);
         }
-        auto place = [&](int unit, ggml_tensor * t, size_t & off) {
-            if (off == 0) {  // first tensor of a copied unit
-                slot_of[unit] = (int) copied.size() % n_slots;
-                copied.push_back(unit);
+        // every streamed piece gets a tensor in each slot, at the same offset (a unit's pieces are laid
+        // out from the slot's start), so relayout() can move a unit to another slot without copying
+        auto in_slots = [&](ggml_tensor * like, size_t off) {
+            std::vector<ggml_tensor *> per(n_slots);
+            for (int s = 0; s < n_slots; ++s) {
+                per[s] = ggml_dup_tensor(wctx, like);
+                ggml_set_name(per[s], like->name);
+                ggml_backend_tensor_alloc(slots[s], per[s], (char *) ggml_backend_buffer_get_base(slots[s]) + off);
             }
-            ggml_backend_buffer_t buf = slots[slot_of[unit]];
-            ggml_backend_tensor_alloc(buf, t, (char *) ggml_backend_buffer_get_base(buf) + off);
-            off += GGML_PAD(ggml_nbytes(t), align);
+            return per;
         };
-        units.resize(hp.n_layer);
-        slot_of.assign(hp.n_layer + n_chunks, -1);
+        all.resize(hp.n_layer);
+        static_res = is_res;
         size_t res_off = 0;
         for (int il = 0; il < hp.n_layer; ++il) {
             size_t off = 0;
             for (ggml_tensor * t : host_w[il]) {
-                ggml_tensor * d = ggml_dup_tensor(wctx, t);
-                ggml_set_name(d, t->name);
-                staged[t] = d;
                 if (is_res[il]) {  // one copy now; the unit stays empty
+                    ggml_tensor * d = ggml_dup_tensor(wctx, t);
+                    ggml_set_name(d, t->name);
+                    staged[t] = d;
                     ggml_backend_tensor_alloc(resident_buf, d, (char *) ggml_backend_buffer_get_base(resident_buf) + res_off);
                     res_off += GGML_PAD(ggml_nbytes(t), align);
                     ggml_backend_tensor_set(d, t->data, 0, ggml_nbytes(t));
                 } else {
-                    place(il, d, off);
-                    units[il].push_back({t->data, d, ggml_nbytes(t)});
+                    all[il].push_back({t, t->data, ggml_nbytes(t), in_slots(t, off)});
+                    off += GGML_PAD(ggml_nbytes(t), align);
                 }
             }
         }
@@ -1389,17 +1571,19 @@ struct streamer_t {
             if (!head_streamed) {
                 head.push_back(M.output);
                 head_row0.push_back(0);
-                units.push_back({});
+                all.push_back({});
                 continue;
             }
             const int64_t r0 = j * chunk_rows, rn = std::min<int64_t>(chunk_rows, M.output->ne[1] - r0);
-            ggml_tensor * d = ggml_new_tensor_2d(wctx, M.output->type, M.output->ne[0], rn);
-            size_t off = 0;
-            place(hp.n_layer + j, d, off);
-            head.push_back(d);
+            ggml_tensor * like = ggml_new_tensor_2d(wctx, M.output->type, M.output->ne[0], rn);
+            head.push_back(nullptr);
             head_row0.push_back(r0);
-            units.push_back({{(const char *) M.output->data + r0 * row_bytes, d, (size_t) rn * row_bytes}});
+            all.push_back({{nullptr, (const char *) M.output->data + r0 * row_bytes, (size_t) rn * row_bytes, in_slots(like, 0)}});
         }
+        tail_on.assign(hp.n_layer, false);
+        tail_dev.assign(hp.n_layer, {});
+        tail_parts.assign(hp.n_layer, {});
+        relayout();
 
         ggml_init_params pp = { ggml_tensor_overhead() * 20, nullptr, true };
         pctx = ggml_init(pp);
@@ -1433,7 +1617,167 @@ struct streamer_t {
                 res.size(), hp.n_layer, resident_bytes / 1048576.0, ids.empty() ? "" : ": ", ids.c_str());
     }
 
-    // k-th copied unit
+    // units, the copy order and each copied unit's slot (round-robin over the copied units), and the
+    // weight each layer tensor maps to, from all / static_res / tail_on. Call with both streams idle
+    void relayout() {
+        const int L = net.hp.n_layer, U = (int) all.size(), K = (int) slots.size();
+        units.assign(U, {});
+        copied.clear();
+        slot_of.assign(U, -1);
+        for (int u = 0; u < U; ++u) {
+            if (all[u].empty()) continue;   // a resident head, or a --resident layer
+            if (u < L && tail_on[u]) {
+                for (size_t i = 0; i < all[u].size(); ++i) staged[all[u][i].src] = tail_dev[u][i];
+                continue;
+            }
+            const int s = (int) copied.size() % K;
+            slot_of[u] = s;
+            copied.push_back(u);
+            for (const spiece_t & p : all[u]) {
+                units[u].push_back({p.host, p.dev[s], p.bytes});
+                if (p.src) staged[p.src] = p.dev[s];
+            }
+            if (u >= L) head[u - L] = all[u][0].dev[s];
+        }
+    }
+
+    // --elastic: as many streamed layers as fit in the cache cells from `bound` on (in every attention
+    // layer's K and V) are kept there instead of streamed. The caller guarantees no forward reads or
+    // writes a cell at or past tail_lo until the next call. Layers are taken in an order whose every
+    // prefix is spread over the model. A matrix goes, largest first, into the tail with the most room,
+    // packed from its end downward; what does not fit continues in the next tail, as a separate run of
+    // rows (an FFN matrix is about half a tail at 57k). Placement is deterministic in the tails' sizes,
+    // so a layer whose placement survives a new bound keeps its data (no copy)
+    int set_tail(int bound) {
+        const int L = net.hp.n_layer;
+        bound = std::min(bound, mem.n_ctx);
+        if (bound == tail_bound) return tail_lo;
+        ggml_backend_synchronize(compute);
+        ggml_backend_synchronize(copy);
+        struct region_t { ggml_tensor * kv; size_t lo, hi; };
+        std::vector<region_t> regs;
+        for (int il = 0; il < L; ++il) {
+            for (ggml_tensor * kv : {mem.k[il], mem.v[il]}) {
+                if (kv && (size_t) bound * kv->nb[1] < ggml_nbytes(kv)) regs.push_back({kv, (size_t) bound * kv->nb[1], ggml_nbytes(kv)});
+            }
+        }
+        std::vector<int> prio;   // every prefix spread over the model
+        std::vector<bool> seen(L, false);
+        for (int k = 1; k <= L; ++k) {
+            for (int il : spread(k, L)) if (!seen[il]) { seen[il] = true; prio.push_back(il); }
+        }
+        struct part_t { ggml_tensor * kv; size_t off; int64_t r0, r1; };
+        std::vector<std::vector<std::vector<part_t>>> loc(L);   // layer, piece, parts
+        const size_t min_part = 4u << 20;
+        for (int il : prio) {
+            if (all[il].empty()) continue;
+            std::vector<size_t> order(all[il].size());
+            for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return all[il][a].bytes > all[il][b].bytes; });
+            std::vector<region_t> trial = regs;
+            std::vector<std::vector<part_t>> got(all[il].size());
+            bool ok = true;
+            for (size_t i : order) {
+                const ggml_tensor * t = all[il][i].src;
+                const size_t rb = t->nb[1];
+                int64_t r = 0;
+                while (ok && r < t->ne[1]) {
+                    int best = -1;
+                    for (int g = 0; g < (int) trial.size(); ++g) {
+                        if (best < 0 || trial[g].hi - trial[g].lo > trial[best].hi - trial[best].lo) best = g;
+                    }
+                    const size_t room = best < 0 ? 0 : trial[best].hi - trial[best].lo;
+                    const int64_t left = t->ne[1] - r;
+                    // rows that fit after aligning the start down to 256 bytes
+                    int64_t take = room >= 256 ? std::min<int64_t>(left, (int64_t) ((room - 255) / rb)) : 0;
+                    if (take < left && (size_t) take * rb < min_part) take = 0;
+                    if (take <= 0) { ok = false; break; }
+                    trial[best].hi = (trial[best].hi - (size_t) take * rb) & ~(size_t) 255;
+                    got[i].push_back({trial[best].kv, trial[best].hi, r, r + take});
+                    r += take;
+                }
+                if (!ok) break;
+            }
+            if (!ok) break;
+            regs = trial;
+            loc[il] = got;
+        }
+        // tensors for the new layout; data is copied only where a layer was not already in place
+        ggml_init_params ip = { ggml_tensor_overhead() * (L * 16 * 4 + 8), nullptr, true };
+        ggml_context * nctx = ggml_init(ip);
+        std::vector<std::vector<ggml_tensor *>> ndev(L);
+        std::vector<std::vector<std::vector<ggml_tensor *>>> nparts(L);
+        int lo = INT_MAX, n = 0;
+        size_t copied_bytes = 0;
+        for (const auto & [w, parts] : tail_split) g_split.erase(w);
+        tail_split.clear();
+        for (int il = 0; il < L; ++il) {
+            if (loc[il].empty()) continue;
+            bool same = tail_on[il];
+            for (size_t i = 0; same && i < loc[il].size(); ++i) {
+                same = tail_parts[il][i].size() == loc[il][i].size();
+                for (size_t j = 0; same && j < loc[il][i].size(); ++j) {
+                    same = tail_parts[il][i][j]->data == (char *) loc[il][i][j].kv->data + loc[il][i][j].off &&
+                           tail_parts[il][i][j]->ne[1] == loc[il][i][j].r1 - loc[il][i][j].r0;
+                }
+            }
+            for (size_t i = 0; i < loc[il].size(); ++i) {
+                const ggml_tensor * t = all[il][i].src;
+                std::vector<ggml_tensor *> ps;
+                for (const part_t & q : loc[il][i]) {
+                    ggml_tensor * d = ggml_new_tensor_2d(nctx, t->type, t->ne[0], q.r1 - q.r0);
+                    ggml_set_name(d, t->name);
+                    ggml_backend_tensor_alloc(mem.buf, d, (char *) q.kv->data + q.off);
+                    if (!same) {
+                        ggml_backend_tensor_set(d, (const char *) all[il][i].host + q.r0 * t->nb[1], 0, ggml_nbytes(d));
+                        copied_bytes += ggml_nbytes(d);
+                    }
+                    ps.push_back(d);
+                    lo = std::min(lo, (int) (q.off / q.kv->nb[1]));
+                }
+                ggml_tensor * whole = ps[0];
+                if (ps.size() > 1) {   // a placeholder standing for the stacked parts
+                    whole = ggml_dup_tensor(nctx, t);
+                    ggml_set_name(whole, t->name);
+                    g_split[whole] = ps;
+                    tail_split[whole] = ps;
+                }
+                ndev[il].push_back(whole);
+                nparts[il].push_back(ps);
+            }
+            ++n;
+        }
+        // cells that held weights and are now below the new ones: attention reads whole KV_BUCKET widths
+        // and only masks unused cells, so weight bytes left there (NaN or inf as q8_0/f16 scales) would
+        // poison the softmax once the sequence's width reaches them. Cells below the old tail hold KV
+        if (tail_lo != INT_MAX) {
+            for (int il = 0; il < L; ++il) {
+                for (ggml_tensor * kv : {mem.k[il], mem.v[il]}) {
+                    if (!kv) continue;
+                    size_t hi = ggml_nbytes(kv);
+                    for (const region_t & g : regs) if (g.kv == kv) hi = g.hi;
+                    const size_t z0 = (size_t) tail_lo * kv->nb[1];
+                    if (z0 < hi) ggml_backend_tensor_memset(kv, 0, z0, hi - z0);
+                }
+            }
+        }
+        for (int il = 0; il < L; ++il) tail_on[il] = !loc[il].empty();
+        tail_dev = std::move(ndev);
+        tail_parts = std::move(nparts);
+        relayout();
+        if (tctx) ggml_free(tctx);
+        tctx = nctx;
+        if (n != n_tail) {
+            size_t n_split = tail_split.size();
+            fprintf(stderr, "elastic: %d target layers in the cache past cell %d (bound %d, %zu matrices split, %.0f MiB copied)\n",
+                    n, n ? lo : mem.n_ctx, bound, n_split, copied_bytes / 1048576.0);
+        }
+        n_tail = n;
+        tail_bound = bound;
+        tail_lo = lo;
+        return tail_lo;
+    }
+
     // the last forward's hidden states (after output_norm) of its output rows
     void get_h(std::vector<float> & h, int nr) const {
         h.resize((size_t) nr * net.hp.n_embd);
@@ -1719,7 +2063,7 @@ struct target_t {
     memory_t &   mem;
     streamer_t * streamer = nullptr;
     timing_t     tm;
-    std::vector<uint8_t> arena;
+    graph_cache_t arena;
     // --accept-ratio: the last verify's full logits, and each tree node's row in them
     std::vector<float> full;
     std::vector<int>   full_row;
@@ -1844,8 +2188,9 @@ struct drafter_t {
     std::vector<int> out_id;   // --dist-dump: per output node, its index in nodes
     std::unordered_set<int32_t> eos;
     timing_t tm;
-    std::map<int, std::vector<uint8_t>> arena_chain;   // per padded chain length
-    std::vector<uint8_t> arena_level, arena_commit;
+    std::map<int, graph_cache_t> arena_chain;   // per padded chain length
+    graph_cache_t arena_level;
+    std::vector<uint8_t> arena_commit;
 
     // --mtp: each expanded node's MTP row guesses the child of its top-1 child; when that child is
     // expanded, the guess runs right after it in the same forward (continuing its state), so one
@@ -1869,6 +2214,11 @@ struct drafter_t {
     // the extras' rows shrink linearly from all at extra_ctx_full context tokens to none at extra_ctx_off
     // (0: no taper): each verified row attends over the whole context, which costs more past ~16k
     int extra_ctx_full = 0, extra_ctx_off = 0;
+    // --resident-extra-rows: the cap with target layers in VRAM. Verification is PCIe-bound while the target
+    // streams, so extras are nearly free; each resident layer removes a copy but not its compute, and by
+    // ~8 layers a 128-row verify is compute-bound. The cap moves linearly from extra_rows at no resident
+    // layers to extra_rows_res at res_full of them (n_res is set every step; 0: off)
+    int extra_rows_res = 0, n_res = 0, res_full = 8;
     int n_out_base = 0;                       // output nodes before the extras
     long n_extra = 0, n_extra_mtp = 0, n_rows = 0;
     // --spec-probe: (node, token) candidates for the reached node left after the extras, best first,
@@ -2012,6 +2362,7 @@ struct drafter_t {
             }
             mtp_inputs_t mi = mtp_inputs(c, mem, pos, cell, pos0 + i0, vis);
             mtp_block(c, gf, net, mem, ht, tt, mi.in, mi.sh);   // only its K/V writes are in the graph
+            if (net.sched_graph) { ggml_backend_sched_reset(net.sched); net.sched_graph = nullptr; }
             if (!ggml_backend_sched_alloc_graph(net.sched, gf)) DIE("MTP commit: graph allocation failed");
             ggml_backend_tensor_set(ht, h.data() + (size_t) i0 * E, 0, ggml_nbytes(ht));
             ggml_backend_tensor_set(tt, tok.data() + i0, 0, ggml_nbytes(tt));
@@ -2156,7 +2507,11 @@ struct drafter_t {
             f = std::max(0.0, (double) (extra_ctx_off - prefix_len) / (extra_ctx_off - extra_ctx_full));
         }
         const int max_add = (int) (extra * f);
-        const int max_rows = extra_rows > 0 ? n_out_base + (int) (std::max(0, extra_rows - n_out_base) * f) : std::numeric_limits<int>::max();
+        int cap = extra_rows;
+        if (extra_rows > 0 && extra_rows_res > 0) {
+            cap = extra_rows + (int) std::lround((extra_rows_res - extra_rows) * std::min(1.0, (double) n_res / res_full));
+        }
+        const int max_rows = cap > 0 ? n_out_base + (int) (std::max(0, cap - n_out_base) * f) : std::numeric_limits<int>::max();
         int added = 0;
         while (!q.empty() && added < max_add && (int) out_tok.size() < max_rows) {
             const ext_t e = q.top();
@@ -2538,6 +2893,7 @@ struct args_t {
     double min_gain = 0.0;
     int extra = 0;                 // leaves added to the verify only (drafter_t::extra)
     int extra_rows = 0;
+    int extra_rows_res = 0;        // --resident-extra-rows (drafter_t::extra_rows_res)
     // most tree rows a verification can carry: the budget, or with extras up to --extra-rows in all
     int tree_rows() const {
         if (extra <= 0) return budget;
@@ -2557,6 +2913,8 @@ struct args_t {
     int n_gen = 128, budget = 128, depth = 17, width = 8, pool = 16, topk = 16, n_ctx = 4096, chunk = 512, slots = 2;
     int resident = 0;              // --stream: target layers kept in VRAM (-1: as many as fit)
     int resident_margin = 192;     // MiB --resident auto leaves for compute buffers and CUDA graphs
+    bool elastic = false;          // --elastic: streamed target layers kept in the cache cells the sequence has not reached
+    int  elastic_margin = 1024;    // --elastic-margin: cells of growth allowed before the layout is redone
     bool resident_head = false;    // --stream: target lm_head kept in VRAM
     std::string draft_skip;         // comma-separated decoder layers the draft passes through
     bool residual = false;          // -m holds the streamed matrices as residuals over -md
@@ -2623,11 +2981,15 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--slots")        a.slots = std::stoi(next());
         else if (s == "--resident")     { const std::string v = next(); a.resident = v == "auto" ? -1 : std::stoi(v); }
         else if (s == "--resident-margin") a.resident_margin = std::stoi(next());
+        else if (s == "--elastic")      a.elastic = true;
+        else if (s == "--no-graph-cache") g_graph_cache = false;
+        else if (s == "--elastic-margin") a.elastic_margin = std::stoi(next());
         else if (s == "--resident-head") a.resident_head = true;
         else if (s == "--min-gain")     a.min_gain = std::stod(next());
         else if (s == "--extra")        a.extra = std::stoi(next());
         else if (s == "--extra-mtp-nll") a.extra_mtp_nll = std::stof(next());
         else if (s == "--extra-rows")   a.extra_rows = std::stoi(next());
+        else if (s == "--resident-extra-rows") a.extra_rows_res = std::stoi(next());
         else if (s == "--extra-no-heap") a.extra_heap = false;
         else if (s == "--extra-ctx-full") a.extra_ctx_full = std::stoi(next());
         else if (s == "--extra-ctx-off")  a.extra_ctx_off = std::stoi(next());
@@ -3028,6 +3390,7 @@ struct engine_t {
         drf->min_gain = args.min_gain;
         drf->extra = args.extra;
         drf->extra_rows = args.extra_rows;
+        drf->extra_rows_res = args.extra_rows_res;
         drf->extra_mtp_nll = args.extra_mtp_nll;
         drf->extra_heap = args.extra_heap;
         drf->extra_ctx_full = args.extra_ctx_full;
@@ -3080,8 +3443,8 @@ struct engine_t {
         target.noise = p.temp > 0 && !cand ? &noise_t_tab : nullptr;
         dnet->noise  = p.temp > 0 && (!cand || (args.mtp && !g_noise.blind)) && noise_d_tab.tab ? &noise_d_tab : nullptr;
         if (changed) {
-            noise_t_tab.dev_pos.assign(noise_t_tab.dev_pos.size(), -1);
-            noise_d_tab.dev_pos.assign(noise_d_tab.dev_pos.size(), -1);
+            noise_t_tab.clear();
+            noise_d_tab.clear();
         }
         g_draft_temp = p.draft_temp;
         g_draft_temp_tie = p.draft_temp_tie;
@@ -3163,6 +3526,22 @@ struct engine_t {
         return start;
     }
 
+    // --elastic: cells past the committed sequence that a step can touch (the tree, its levels, the chain)
+    int elastic_reserve() const {
+        return std::max(args.tree_rows(), (args.depth - 1) * drf->rows_per_level()) + 2 + args.depth;
+    }
+
+    // --elastic: lay the cache tail out for a sequence that reaches `need` cells before the next call.
+    // Attention reads whole KV_BUCKET widths, so the tail starts at a bucket boundary past need (and the
+    // margin); weights in cells the mask hides could still be NaN as K/V. Cells from tail_lo on no longer
+    // hold a cached prompt, so prefix reuse is cut there
+    void elastic_fit(int need) {
+        if (!args.elastic || !streamer) return;
+        const int lo = streamer->set_tail(std::min(mem.n_ctx, GGML_PAD(need + args.elastic_margin, KV_BUCKET)));
+        if ((int) kv_tokens.size() > lo) kv_tokens.resize(lo);
+        ckpts.erase(std::remove_if(ckpts.begin(), ckpts.end(), [&](const ckpt_t & c) { return c.pos > lo; }), ckpts.end());
+    }
+
     // one generation from a fresh cache; counters of the drafter and the target are reset first.
     // p must pass check(). on_tokens (if set) sees the output as it grows, at most p.n_gen tokens
     gen_t generate(const std::vector<llama_token> & prompt, const gen_params & p, const on_tokens_t & on_tokens = nullptr) {
@@ -3174,6 +3553,7 @@ struct engine_t {
             return z;
         };
         gen_t g;
+        elastic_fit((int) prompt.size() + elastic_reserve());
         // --prefix-cache: resume from the latest checkpoint the prompt extends, else start fresh
         const int start = args.prefix_cache > 0 ? restore_prefix(prompt) : 0;
         if (start == 0) mem.clear_committed();
@@ -3221,6 +3601,11 @@ struct engine_t {
         if (on_tokens && !on_tokens(out.data(), 1)) g.stopped = true;
         const double t1 = now_s();
         while (!g.stopped && (int) out.size() < p.n_gen && !drf->eos.count(out.back())) {
+            if (args.elastic && streamer) {
+                const int need = prefix_len + (int) chain.size() + elastic_reserve();
+                if (GGML_PAD(need, KV_BUCKET) > streamer->tail_lo) elastic_fit(need);
+            }
+            if (streamer) drf->n_res = streamer->n_tail + (int) std::count(streamer->static_res.begin(), streamer->static_res.end(), true);
             if (prefix_len + (int) chain.size() + std::max(args.tree_rows(), (args.depth - 1) * drf->rows_per_level()) + 2 > mem.n_ctx) {
                 if (args.verbose || !on_tokens) fprintf(stderr, "\ncontext full\n");
                 g.context_full = true;

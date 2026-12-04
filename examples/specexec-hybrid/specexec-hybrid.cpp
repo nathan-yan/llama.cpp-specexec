@@ -399,6 +399,8 @@ int main(int argc, char ** argv) {
             eng.drf->tm.calls ? eng.drf->tm.alloc / eng.drf->tm.calls * 1e3 : 0.0, eng.drf->tm.calls ? eng.drf->tm.compute / eng.drf->tm.calls * 1e3 : 0.0,
             steps ? gr.t_target / steps * 1e3 : 0.0);
 
+    fprintf(stderr, "graph cache: level graph reused %ld times, built %ld\n", eng.drf->arena_level.n_reused, eng.drf->arena_level.n_built);
+
     if (args.check_serial && !eng.streamer) DIE("--check-serial needs --stream");
     if (args.check_serial) {
         // the same target, one token per forward: what tree verification must reproduce (the
@@ -457,7 +459,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    if (args.temp > 0) fprintf(stderr, "noise: %ld rows generated, %.1f ms each\n", g_noise.n_rows,
-                               g_noise.n_rows ? g_noise.t_fill / g_noise.n_rows * 1e3 : 0.0);
+    if (args.temp > 0) fprintf(stderr, "noise: %ld rows uploaded (%ld made ahead), %.2f ms each on the critical path\n", g_noise.n_rows,
+                               g_noise.n_ahead, g_noise.n_rows ? g_noise.t_fill / g_noise.n_rows * 1e3 : 0.0);
     return 0;
 }
