@@ -1,4 +1,4 @@
-// IQ2_KTP x F32 matmul for 1..8 src1 columns on int8 tensor cores (mma.sync m16n8k32 s8, Ampere+).
+// IQ2_KTP x F32 matmul for 1..16 src1 columns on int8 tensor cores (mma.sync m16n8k32 s8, Ampere+).
 //
 // Same structure as the Q2_K small-M kernel (mmq-q2k-small.cu): no weight tile, each lane builds its A fragments
 // in registers straight from the codes, a CUDA block is KS warps on the same 16 rows splitting K, optional
@@ -22,12 +22,14 @@
 
 #define IQ2KTP_SMALL_FRAG_BYTES 2304   // 2048 bytes of int8 B fragments + 8 float scales, padded like the Q2_K frag
 
-// Activation frag per 256 K positions, all 8 columns: bytes 0..2047 [group pair p 0..3][lane 0..31] int4
-// {b0, b1 of group 2p, b0, b1 of group 2p+1}; bytes 2048..2079 float d of columns 0..7.
-// One warp per (block of K, column): grid nb, block (32, 8). Lane l holds column positions 32c + l.
+// Activation frag per 256 K positions and 8 columns: bytes 0..2047 [group pair p 0..3][lane 0..31] int4
+// {b0, b1 of group 2p, b0, b1 of group 2p+1}; bytes 2048..2079 float d of columns 0..7. Columns 8..15 (up to 16
+// columns) have their own frags after all nb of the first eight's: frag (h, kb) at (h*nb + kb)*FRAG_BYTES.
+// One warp per (block of K, column): grid (nb, halves), block (32, 8). Lane l holds column positions 32c + l.
 static __global__ void iq2ktp_small_quantize(const float * __restrict__ x, char * __restrict__ yf, const int64_t ldx, const int ncols) {
-    const int kb = blockIdx.x, col = threadIdx.y, lane = threadIdx.x;
-    char * blk = yf + (size_t) kb*IQ2KTP_SMALL_FRAG_BYTES;
+    const int kb = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
+    const int lcol = threadIdx.y, col = 8*h + lcol;
+    char * blk = yf + ((size_t) h*gridDim.x + kb)*IQ2KTP_SMALL_FRAG_BYTES;
     const int t = lane >> 3, hi = (lane >> 2) & 1, i = lane & 3;   // position 32c + 8t + 4hi + i
     float v[8];
     float amax = 0.f;
@@ -44,10 +46,10 @@ static __global__ void iq2ktp_small_quantize(const float * __restrict__ x, char 
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         const int8_t q = amax == 0.f ? 0 : (int8_t) roundf(v[c] / d);
-        blk[(32*(c >> 1) + 4*col + t)*16 + 8*(c & 1) + 4*hi + i] = q;
+        blk[(32*(c >> 1) + 4*lcol + t)*16 + 8*(c & 1) + 4*hi + i] = q;
     }
     if (lane == 0) {
-        ((float *) (blk + 2048))[col] = d;
+        ((float *) (blk + 2048))[lcol] = d;
     }
 }
 
@@ -95,26 +97,35 @@ static __device__ __forceinline__ void iq2ktp_small_load_b(iq2ktp_small_b & b, c
     b.d8[0] = d.x; b.d8[1] = d.y;
 }
 
-// One 256-weight block of a 16-row tile (r0: row g, r1: row g+8). tab: the 16 iq4k sub-scales in shared memory
-// (lanes index it with different nibbles; constant memory would serialize them).
-static __device__ __forceinline__ void iq2ktp_small_tile_block(float (&acc)[4], const iq2ktp_small_a & r0, const iq2ktp_small_a & r1,
-                                                               const iq2ktp_small_b & b, const int * __restrict__ tab) {
-    int ci[4] = {0, 0, 0, 0};
+// One 256-weight block of a 16-row tile (r0: row g, r1: row g+8) against NH 8-column halves. The decoded A
+// fragments are shared by the halves' MMAs: decoding is most of the kernel's work, so 16 columns cost much less
+// than two 8-column passes. tab: the 16 iq4k sub-scales in shared memory (lanes index it with different nibbles;
+// constant memory would serialize them).
+template <int NH>
+static __device__ __forceinline__ void iq2ktp_small_tile_block(float (&acc)[NH][4], const iq2ktp_small_a & r0, const iq2ktp_small_a & r1,
+                                                               const iq2ktp_small_b (&b)[NH], const int * __restrict__ tab) {
+    int ci[NH][4] = {};
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         int a0, a1, a2, a3;
         iq2ktp_decode8((c & 1) ? ((uint32_t) r0.q[c >> 1] >> 16) : (r0.q[c >> 1] & 0xFFFF), a0, a2);
         iq2ktp_decode8((c & 1) ? ((uint32_t) r1.q[c >> 1] >> 16) : (r1.q[c >> 1] & 0xFFFF), a1, a3);
-        int cq[4] = {0, 0, 0, 0};
-        iq2ktp_small_mma(cq, a0, a1, a2, a3, b.q[c][0], b.q[c][1]);
         const int sh = 8*(c & 3) + 4*(c >> 2);
         const int s0 = tab[(r0.sc >> sh) & 0xF], s1 = tab[(r1.sc >> sh) & 0xF];
-        ci[0] += cq[0]*s0; ci[1] += cq[1]*s0; ci[2] += cq[2]*s1; ci[3] += cq[3]*s1;
+#pragma unroll
+        for (int h = 0; h < NH; ++h) {
+            int cq[4] = {0, 0, 0, 0};
+            iq2ktp_small_mma(cq, a0, a1, a2, a3, b[h].q[c][0], b[h].q[c][1]);
+            ci[h][0] += cq[0]*s0; ci[h][1] += cq[1]*s0; ci[h][2] += cq[2]*s1; ci[h][3] += cq[3]*s1;
+        }
     }
-    acc[0] = fmaf(b.d8[0], (float) ci[0], acc[0]);
-    acc[1] = fmaf(b.d8[1], (float) ci[1], acc[1]);
-    acc[2] = fmaf(b.d8[0], (float) ci[2], acc[2]);
-    acc[3] = fmaf(b.d8[1], (float) ci[3], acc[3]);
+#pragma unroll
+    for (int h = 0; h < NH; ++h) {
+        acc[h][0] = fmaf(b[h].d8[0], (float) ci[h][0], acc[h][0]);
+        acc[h][1] = fmaf(b[h].d8[1], (float) ci[h][1], acc[h][1]);
+        acc[h][2] = fmaf(b[h].d8[0], (float) ci[h][2], acc[h][2]);
+        acc[h][3] = fmaf(b[h].d8[1], (float) ci[h][3], acc[h][3]);
+    }
 }
 
 // NCOLS: ncols rounded up to even (bounds the epilogue loops; stores check ncols). KS: warps per CUDA block.
@@ -139,32 +150,37 @@ iq2ktp_small_mul_mat(const block_iq2_ktp_sb * __restrict__ x, const int4 * __res
     const block_iq2_ktp_sb * x0 = x + min(row0 + g,     M - 1)*s01;
     const block_iq2_ktp_sb * x1 = x + min(row0 + g + 8, M - 1)*s01;
 
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    constexpr int NH = NCOLS > 8 ? 2 : 1;   // 8-column halves
+    float acc[NH][4] = {};
     iq2ktp_small_a r0, r1;
-    iq2ktp_small_b b;
+    iq2ktp_small_b b[NH];
     int kb = split*nb/nsplit + wk;
     if (kb < kb_end) {
         iq2ktp_small_load_a(r0, x0, kb, t);
         iq2ktp_small_load_a(r1, x1, kb, t);
-        iq2ktp_small_load_b(b, yf, kb, lane);
+#pragma unroll
+        for (int h = 0; h < NH; ++h) iq2ktp_small_load_b(b[h], yf + (size_t) h*nb*(IQ2KTP_SMALL_FRAG_BYTES/16), kb, lane);
     }
     for (; kb < kb_end; kb += KS) {
-        iq2ktp_small_tile_block(acc, r0, r1, b, tab);
+        iq2ktp_small_tile_block<NH>(acc, r0, r1, b, tab);
         const int kn = kb + KS;
         if (kn < kb_end) {
             iq2ktp_small_load_a(r0, x0, kn, t);
             iq2ktp_small_load_a(r1, x1, kn, t);
-            iq2ktp_small_load_b(b, yf, kn, lane);
+#pragma unroll
+            for (int h = 0; h < NH; ++h) iq2ktp_small_load_b(b[h], yf + (size_t) h*nb*(IQ2KTP_SMALL_FRAG_BYTES/16), kn, lane);
         }
     }
     const float d0 = __ldg(&x0->d), d1 = __ldg(&x1->d);
-    acc[0] *= d0; acc[1] *= d0; acc[2] *= d1; acc[3] *= d1;
 
     // Sum the KS warps' partial tiles: red[w][row][col].
-    __shared__ float red[KS][16][8];
+    __shared__ float red[KS][16][8*NH];
     __shared__ int   is_last;
-    red[wk][g    ][2*t] = acc[0]; red[wk][g    ][2*t + 1] = acc[1];
-    red[wk][g + 8][2*t] = acc[2]; red[wk][g + 8][2*t + 1] = acc[3];
+#pragma unroll
+    for (int h = 0; h < NH; ++h) {
+        red[wk][g    ][8*h + 2*t] = acc[h][0]*d0; red[wk][g    ][8*h + 2*t + 1] = acc[h][1]*d0;
+        red[wk][g + 8][8*h + 2*t] = acc[h][2]*d1; red[wk][g + 8][8*h + 2*t + 1] = acc[h][3]*d1;
+    }
     __syncthreads();
 
     float * wtile = ws + (size_t) tile*nsplit*16*NCOLS;
@@ -220,7 +236,8 @@ static void iq2ktp_small_launch_ks(const block_iq2_ktp_sb * x, const int4 * yf, 
         case 1:  iq2ktp_small_mul_mat<2, KS><<<grid, block, 0, stream>>>(x, yf, dst, ws, counters, M, nb, s01, s1, ncols, nsplit); break;
         case 2:  iq2ktp_small_mul_mat<4, KS><<<grid, block, 0, stream>>>(x, yf, dst, ws, counters, M, nb, s01, s1, ncols, nsplit); break;
         case 3:  iq2ktp_small_mul_mat<6, KS><<<grid, block, 0, stream>>>(x, yf, dst, ws, counters, M, nb, s01, s1, ncols, nsplit); break;
-        default: iq2ktp_small_mul_mat<8, KS><<<grid, block, 0, stream>>>(x, yf, dst, ws, counters, M, nb, s01, s1, ncols, nsplit); break;
+        case 4:  iq2ktp_small_mul_mat<8, KS><<<grid, block, 0, stream>>>(x, yf, dst, ws, counters, M, nb, s01, s1, ncols, nsplit); break;
+        default: iq2ktp_small_mul_mat<16, KS><<<grid, block, 0, stream>>>(x, yf, dst, ws, counters, M, nb, s01, s1, ncols, nsplit); break;
     }
 }
 
@@ -229,13 +246,27 @@ bool ggml_cuda_should_use_iq2ktp_small(const ggml_tensor * src0, const ggml_tens
         return false;
     }
     return src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-        src1->ne[1] >= 1 && src1->ne[1] <= 8 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
+        src1->ne[1] >= 1 && src1->ne[1] <= 16 && ggml_is_matrix(src0) && ggml_is_matrix(src1) &&
         src0->ne[0] % QK_IQ2_KTP_SB == 0 && src1->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float) &&
         src0->nb[1] % sizeof(block_iq2_ktp_sb) == 0 && src1->nb[1] % sizeof(float) == 0;
 }
 
 void ggml_cuda_mul_mat_iq2ktp_small(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
+
+    // GGML_CUDA_IQ2KTP_SPLIT16=1: 9-16 columns as two 8-column products, which the 16-column kernel must match
+    // bit for bit (each column is quantized alone and summed in the same order); a check, not a speed option
+    static const bool split16 = getenv("GGML_CUDA_IQ2KTP_SPLIT16") != nullptr;
+    if (split16 && src1->ne[1] > 8) {
+        for (int64_t c0 = 0; c0 < src1->ne[1]; c0 += 8) {
+            ggml_tensor s1v = *src1, dv = *dst;
+            s1v.ne[1] = dv.ne[1] = std::min<int64_t>(8, src1->ne[1] - c0);
+            s1v.data = (char *) src1->data + c0*src1->nb[1];
+            dv.data  = (char *) dst->data  + c0*dst->nb[1];
+            ggml_cuda_mul_mat_iq2ktp_small(ctx, src0, &s1v, &dv);
+        }
+        return;
+    }
 
     const int     M     = src0->ne[1];
     const int     K     = src0->ne[0];
@@ -244,8 +275,9 @@ void ggml_cuda_mul_mat_iq2ktp_small(ggml_backend_cuda_context & ctx, const ggml_
     const int64_t s01   = src0->nb[1] / sizeof(block_iq2_ktp_sb);
     const int64_t s1    = dst->nb[1] / sizeof(float);
 
-    ggml_cuda_pool_alloc<char> yf(ctx.pool(), (size_t) nb*IQ2KTP_SMALL_FRAG_BYTES);
-    iq2ktp_small_quantize<<<nb, dim3(32, 8), 0, stream>>>((const float *) src1->data, yf.get(), src1->nb[1]/sizeof(float), ncols);
+    const int nh = ncols > 8 ? 2 : 1;
+    ggml_cuda_pool_alloc<char> yf(ctx.pool(), (size_t) nh*nb*IQ2KTP_SMALL_FRAG_BYTES);
+    iq2ktp_small_quantize<<<dim3(nb, nh), dim3(32, 8), 0, stream>>>((const float *) src1->data, yf.get(), src1->nb[1]/sizeof(float), ncols);
 
     // Measured on an RTX 4070: KS and split-K barely matter for this ALU-bound kernel (within ~3% across KS 4/8/12
     // and nsplit 1-6); keep the Q2_K kernel's choice.
@@ -256,7 +288,7 @@ void ggml_cuda_mul_mat_iq2ktp_small(ggml_backend_cuda_context & ctx, const ggml_
     ggml_cuda_pool_alloc<float> ws(ctx.pool());
     ggml_cuda_pool_alloc<int>   counters(ctx.pool());
     if (nsplit > 1) {
-        ws.alloc((size_t) ntiles*nsplit*16*8);
+        ws.alloc((size_t) ntiles*nsplit*16*16);
         counters.alloc(ntiles);
         CUDA_CHECK(cudaMemsetAsync(counters.get(), 0, ntiles*sizeof(int), stream));
     }
