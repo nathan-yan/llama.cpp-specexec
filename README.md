@@ -1,11 +1,16 @@
 # llama.cpp-specexec
 <div align="center">
 
-<img width="1946" height="604" alt="qwen-demo-side-by-side" src="https://github.com/user-attachments/assets/c762cdaf-ccce-42d8-92fd-5353888ff7ab" />
-
 <b>A vibe-coded [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for Speculative Execution</b>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+
+
+<figure>
+<img width="1946" height="604" alt="qwen-demo-side-by-side" src="https://github.com/user-attachments/assets/c762cdaf-ccce-42d8-92fd-5353888ff7ab" />
+<figcaption>Speed comparison between Q4_K_M with MTP=2 against SpecExec on solving AIME II 2026 Problem #7</figcaption>
+</figure>
+<br/><br/>
 
 </div>
 
