@@ -1,7 +1,7 @@
 # llama.cpp-specexec
 <div align="center">
 
-<b>A vibe-coded [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for Speculative Execution</b>
+<b>A (vibe-coded) [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for Speculative Execution</b>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
@@ -67,6 +67,67 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
   "messages": [{"role": "user", "content": "Explain why the sky is blue."}],
   "temperature": 1.0, "top_k": 20, "top_p": 0.95
 }'
+```
+
+
+### 5. (Optional) Use a harness
+
+Most of our testing has been with Pi. An example `models.json` would be
+
+```json
+{
+    "$schema": "https://pi.dev/schemas/models.schema.json",
+    "providers": {
+        "llama.cpp-local": {
+            "baseUrl": "http://{HOST}:{PORT}/v1",
+            "apiKey": "none",
+            "api": "openai-completions",
+            "models": [
+                {
+                    "id": "qwen3.8-27b-specexec",
+                    "name": "Qwen3.8-27B (SpecExec)",
+                    "reasoning": true,
+                    "contextWindow": 57000,
+                    "thinkingLevelMap": {
+                        "off": "off",
+                        "minimal": null,
+                        "low": "low",
+                        "medium": "medium",
+                        "high": null,
+                        "xhigh": "xhigh",
+                    },
+                    "samplingParams": {
+                        "temperature": 1.0,
+                        "top_p": 0.95,
+                        "top_k": 20
+                    },
+                    "samplingParamsByThinkingLevel": {
+                        "off": {
+                            "temperature": 0.7,
+                            "top_p": 0.8,
+                            "top_k": 20
+                        }
+                    }
+                }
+            ]
+        }
+    }
+}
+```
+
+We'd also recommend modifying your compaction settings:
+
+```json
+{
+  "compaction": {
+    "modelOverrides": {
+      "llama.cpp-local/qwen3.8-27b-specexec": {
+        "reserveTokens": 20000,
+        "keepRecentTokens": 5000
+      }
+    }
+  }
+}
 ```
 
 ## Description
