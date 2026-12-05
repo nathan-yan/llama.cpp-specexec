@@ -2764,6 +2764,31 @@ void dequantize_row_iq4_xs(const block_iq4_xs * GGML_RESTRICT x, float * GGML_RE
     }
 }
 
+static const int8_t iq2_ktp_scale_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// x must start a superblock: whole rows, or a whole tensor of rows (ne0 % 1024 == 0).
+void dequantize_row_iq2_ktp(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_IQ2_KTP_SB == 0);
+    const block_iq2_ktp_sb * x = (const block_iq2_ktp_sb *) vx;
+    for (int64_t s = 0; s < k / QK_IQ2_KTP_SB; ++s) {
+        const float d = x[s].d;
+        for (int b = 0; b < 4; ++b) {
+            for (int c = 0; c < 8; ++c) {
+                const float dl = d * iq2_ktp_scale_values[(x[s].scales[4*b + c%4] >> 4*(c/4)) & 0xF];
+                for (int t = 0; t < 4; ++t) {
+                    uint32_t v = (uint32_t) x[s].qs[32*b + 8*t + c] + 4096;
+                    float * yy = y + s*QK_IQ2_KTP_SB + 256*b + 32*c + 8*t;
+                    for (int i = 0; i < 8; ++i) {
+                        v *= 0xCBAC1FEDu;
+                        const uint32_t m = v & 0x3F3F3F3Fu;
+                        yy[i] = dl * (int) ((m & 0xFF) + ((m >> 8) & 0xFF) + ((m >> 16) & 0xFF) + (m >> 24) - 126);
+                    }
+                }
+            }
+        }
+    }
+}
+
 //===================================== Q8_K ==============================================
 
 void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K * GGML_RESTRICT y, int64_t k) {
@@ -5616,6 +5641,19 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ4_XS:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_xs, data, nb);
+            } break;
+        case GGML_TYPE_IQ2_KTP:
+            {
+                if (nbytes % sizeof(block_iq2_ktp_sb) != 0) {
+                    fprintf(stderr, "%s: invalid iq2_ktp size %zu\n", __func__, nbytes);
+                    return false;
+                }
+                const block_iq2_ktp_sb * q = (const block_iq2_ktp_sb *) data;
+                for (size_t i = 0; i < nbytes / sizeof(block_iq2_ktp_sb); ++i) {
+                    if (!validate_float(q[i].d, i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_IQ4_NL:
             {

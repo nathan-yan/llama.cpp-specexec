@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vecdotq.cuh"
+#include "iq2ktp.cuh"
 
 #include "mmq.cuh"
 
@@ -1488,6 +1489,71 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df[i*sram_stride             + threadIdx.x % 8] = d * (ls - 32);
 #else
         x_df[i*(MMQ_TILE_NE_K/4) + i/4 + threadIdx.x % 8] = d * (ls - 32);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
+// IQ2_KTP: one thread per code, so a warp decodes one 256-weight row block per pass (the codes come from one
+// 64-byte span); weights are written in natural order (int 8c + 2t holds weights 32c + 8t .. +3).
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq2_ktp(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    static_assert(warp_size == 32, "IQ2_KTP MMQ assumes 32-wide warps");
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_IQ4_XS, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    const int p = threadIdx.x;          // code position 8t + c
+    const int t = p / 8, c = p % 8;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps) {
+        int i = i0 + threadIdx.y;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const int64_t kb = (int64_t) kbx0 + (int64_t) i*stride;
+        const block_iq2_ktp_sb * sb = iq2ktp_sb(x, kb);
+        int lo, hi;
+        iq2ktp_decode8(sb->qs[32*(kb % 4) + p], lo, hi);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*sram_stride + 8*c + 2*t + 0] = lo;
+        x_qs[i*sram_stride + 8*c + 2*t + 1] = hi;
+#else
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*c + 2*t + 0] = lo;
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*c + 2*t + 1] = hi;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+
+    constexpr int rows_per_warp = warp_size / 8;
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / 8;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const int64_t kb = (int64_t) kbx0 + (int64_t) i*stride;
+        const block_iq2_ktp_sb * sb = iq2ktp_sb(x, kb);
+        const float dl = sb->d * iq2ktp_scale(sb, kb % 4, threadIdx.x % 8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride             + threadIdx.x % 8] = dl;
+#else
+        x_df[i*(MMQ_TILE_NE_K/4) + i/4 + threadIdx.x % 8] = dl;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 }

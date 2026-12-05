@@ -459,6 +459,25 @@ typedef struct {
 } block_iq4_xs;
 static_assert(sizeof(block_iq4_xs) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/2, "wrong iq4_xs block size/padding");
 
+// IQ2_KTP: ik_llama.cpp's IQ2_KT (2.125 bpw trellis-style VQ: 8 weights per 16-bit code into a fixed hashed
+// codebook, a 4-bit sub-scale per 32 weights, one float scale per row) repacked for small-batch GPU matmuls.
+// A superblock covers 1024 weights (4 blocks of 256):
+//   d          the row scale, ik's 1.05 inference factor already applied
+//   scales     block b, 32-weight group c: (scales[4b + c%4] >> 4*(c/4)) & 0xF indexes kvalues_iq4nl-like iq4k values
+//   qs         block b, position 8t + c: the code of weights 32c + 8t .. 32c + 8t + 7 of the block (t 0..3, c 0..7),
+//              so the 8 codes one mma lane needs are 16 contiguous bytes
+// Weight value: d * iq2ktp_scale[nibble] * cb(code, i), cb(code, i) = sum of the 4 bytes of
+// ((code + 4096) * 0xCBAC1FED^(i+1)) & 0x3F3F3F3F, minus 126.
+// To ggml the type is 256-weight blocks of 69 bytes (276 / 4), so rows must be a multiple of 1024 weights.
+#define QK_IQ2_KTP_SB 1024
+typedef struct {
+    float    d;
+    uint8_t  scales[16];
+    uint16_t qs[128];
+} block_iq2_ktp_sb;
+static_assert(sizeof(block_iq2_ktp_sb) == 276, "wrong iq2_ktp superblock size/padding");
+#define IQ2_KTP_TYPE_SIZE 69
+
 #endif // GGML_COMMON_DECL
 #endif // GGML_COMMON_DECL
 

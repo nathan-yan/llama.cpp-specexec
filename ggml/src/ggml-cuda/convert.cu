@@ -1,4 +1,5 @@
 #include "convert.cuh"
+#include "iq2ktp.cuh"
 #include "dequantize.cuh"
 
 #include <cstdint>
@@ -368,6 +369,29 @@ static void dequantize_row_iq1_m_cuda(const void * vx, dst_t * y, const int64_t 
     dequantize_block_iq1_m<<<nb, 32, 0, stream>>>(vx, y);
 }
 
+// One CUDA block per 256-weight block, one thread per code (qs position 8t + c -> weights 32c + 8t .. +7).
+template<typename dst_t>
+static __global__ void dequantize_block_iq2_ktp(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t kb = blockIdx.x;
+    const int b = kb % 4, p = threadIdx.x, t = p / 8, c = p % 8;
+    const block_iq2_ktp_sb * sb = iq2ktp_sb(vx, kb);
+    const float dl = sb->d * iq2ktp_scale(sb, b, c);
+    int lo, hi;
+    iq2ktp_decode8(sb->qs[32*b + p], lo, hi);
+    dst_t * y = yy + kb*QK_K + 32*c + 8*t;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        y[i]     = ggml_cuda_cast<dst_t>(dl * (float) (int8_t) (lo >> 8*i));
+        y[i + 4] = ggml_cuda_cast<dst_t>(dl * (float) (int8_t) (hi >> 8*i));
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_iq2_ktp_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_IQ2_KTP_SB == 0);
+    dequantize_block_iq2_ktp<<<k / QK_K, 32, 0, stream>>>(vx, y);
+}
+
 template<typename dst_t>
 static void dequantize_row_iq4_xs_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = (k + QK_K - 1) / QK_K;
@@ -535,6 +559,8 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_iq4_nl_cuda;
         case GGML_TYPE_IQ4_XS:
             return dequantize_row_iq4_xs_cuda;
+        case GGML_TYPE_IQ2_KTP:
+            return dequantize_row_iq2_ktp_cuda;
         case GGML_TYPE_IQ3_S:
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
@@ -595,6 +621,8 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_iq4_nl_cuda;
         case GGML_TYPE_IQ4_XS:
             return dequantize_row_iq4_xs_cuda;
+        case GGML_TYPE_IQ2_KTP:
+            return dequantize_row_iq2_ktp_cuda;
         case GGML_TYPE_IQ3_S:
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
@@ -652,6 +680,8 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_iq4_nl_cuda;
         case GGML_TYPE_IQ4_XS:
             return dequantize_row_iq4_xs_cuda;
+        case GGML_TYPE_IQ2_KTP:
+            return dequantize_row_iq2_ktp_cuda;
         case GGML_TYPE_IQ3_S:
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:

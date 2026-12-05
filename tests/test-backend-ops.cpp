@@ -4966,6 +4966,112 @@ struct test_gated_delta_net : public test_case {
     }
 };
 
+// GGML_OP_GATED_DELTA_NET in tree mode (ggml_gated_delta_net_tree): a random forest in depth-first
+// order, roots starting from random initial states, a stack slot per depth, some nodes' states output
+struct test_gated_delta_net_tree : public test_case {
+    const int64_t head_count;
+    const int64_t head_size;
+    const int64_t n_tokens;
+    const int     v_repeat;
+    const int64_t n_states;
+    const bool    kda;
+    const uint32_t seed;
+    const ggml_type pool_type;   // GGML_TYPE_COUNT: plain form; else the pool form with this state type
+
+    std::vector<int32_t> tree;
+    int64_t n_out   = 0;
+    int64_t n_stack = 0;
+
+    std::string vars() override {
+        return VARS_TO_STR8(head_count, head_size, n_tokens, v_repeat, n_states, kda, seed, pool_type);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GATED_DELTA_NET_TREE";
+    }
+
+    test_gated_delta_net_tree(int64_t head_count = 4, int64_t head_size = 16, int64_t n_tokens = 16,
+            int v_repeat = 1, int64_t n_states = 2, bool kda = false, uint32_t seed = 1, ggml_type pool_type = GGML_TYPE_COUNT)
+        : head_count(head_count), head_size(head_size), n_tokens(n_tokens), v_repeat(v_repeat),
+          n_states(n_states), kda(kda), seed(seed), pool_type(pool_type) {
+        std::mt19937 rng(seed);
+        std::vector<int> path;    // current root-to-node path (DFS)
+        std::vector<int> depth(n_tokens), parent(n_tokens), n_children(n_tokens, 0);
+        for (int t = 0; t < n_tokens; ++t) {
+            // attach to a random node of the current path, or start a new root
+            const int d = path.empty() ? -1 : (int) (rng() % (path.size() + 1)) - 1;
+            path.resize(d + 1);
+            parent[t] = d < 0 ? -1 : path[d];
+            depth[t]  = d + 1;
+            if (parent[t] >= 0) { n_children[parent[t]]++; }
+            path.push_back(t);
+            n_stack = std::max<int64_t>(n_stack, depth[t] + 1);
+        }
+        tree.assign(4 * n_tokens, -1);
+        for (int t = 0; t < n_tokens; ++t) {
+            const int p = parent[t];
+            if (p < 0) {
+                tree[4*t + 0] = (int) (rng() % n_states);
+            } else if (p != t - 1) {
+                tree[4*t + 1] = depth[p];
+            }
+            if (n_children[t] > 1) {
+                tree[4*t + 2] = depth[t];
+            }
+            if (rng() % 3 == 0) {
+                // the pool form writes into slots after the n_states that are read
+                tree[4*t + 3] = (int) (pool_type == GGML_TYPE_COUNT ? 0 : n_states) + (int) n_out++;
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_tokens, 1);
+        ggml_tensor * k     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count, n_tokens, 1);
+        ggml_tensor * v     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, head_size, head_count * v_repeat, n_tokens, 1);
+        ggml_tensor * g     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kda ? head_size : 1, head_count * v_repeat, n_tokens, 1);
+        ggml_tensor * beta  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, head_count * v_repeat, n_tokens, 1);
+        const bool pool = pool_type != GGML_TYPE_COUNT;
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, pool ? pool_type : GGML_TYPE_F32, head_size, head_size, head_count * v_repeat,
+                                                 pool ? n_states + n_out : n_states);
+        ggml_tensor * tr    = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 4, n_tokens);
+        ggml_set_name(v, "v");
+        ggml_set_name(g, "g");
+        ggml_set_name(beta, "beta");
+        ggml_set_name(tr, "tree");
+        q = ggml_l2_norm(ctx, q, 1e-6f);
+        k = ggml_l2_norm(ctx, k, 1e-6f);
+        if (pool) {
+            // compare the scores and the whole pool after the in-place writes
+            ggml_tensor * out    = ggml_gated_delta_net_tree_pool(ctx, q, k, v, g, beta, state, tr, n_stack);
+            ggml_tensor * scores = ggml_view_1d(ctx, out, out->ne[0] * n_tokens, 0);
+            ggml_tensor * after  = ggml_view_1d(ctx, state, ggml_nelements(state), 0);
+            return ggml_concat(ctx, scores, ggml_cast(ctx, after, GGML_TYPE_F32), 0);
+        }
+        ggml_tensor * out = ggml_gated_delta_net_tree(ctx, q, k, v, g, beta, state, tr, n_out, n_stack);
+        // the stack slots are scratch; compare the scores and the output states only
+        return ggml_view_2d(ctx, out, out->ne[0], n_tokens + n_out * head_size, out->nb[1], 0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) { continue; }
+            if (strcmp(t->name, "tree") == 0) {
+                ggml_backend_tensor_set(t, tree.data(), 0, tree.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "g") == 0) {
+                init_tensor_uniform(t, -20.0f, -1e-4f);
+            } else if (strcmp(t->name, "beta") == 0) {
+                init_tensor_uniform(t, 0.0f, 1.0f);
+            } else if (strcmp(t->name, "v") == 0) {
+                init_tensor_uniform(t, -0.3f, 5.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_GATED_DELTA_NET + GGML_OP_CPY (recurrent cache fusion)
 struct test_gated_delta_net_cache_fusion : public test_case {
     const ggml_type type;
@@ -9609,6 +9715,26 @@ static const ggml_type other_types[] = {
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // specexec-hybrid on Qwen3.8: q8_0/f16 K/V read in place, head size 256, GQA 6, heads interleaved in the cache
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t kv : {512, 2048, 4096}) {
+            for (int64_t nb : {3, 8, 13, 16, 24, 32, 48, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t, {0, 2, 1, 3}));
+            }
+        }
+    }
+    // few rows and a long K at ncols_dst > 1: the MMVQ few-rows variant (a LoRA's A)
+    for (int64_t n : {2, 3, 5, 8}) for (int64_t m : {1, 64, 77}) for (int64_t k : {2048, 17408}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, n, k, {2, 3}, {1, 1}));
+    }
+    // Q2_K at 2..8 columns (mmq-q2k-small.cu): ragged row tiles, KS = 12 (k = 6144), split-K (k = 17408),
+    // and row strides longer than k (k_v)
+    for (int64_t n : {2, 5, 8}) for (int64_t m : {77, 1000}) for (int64_t k : {768, 6144, 17408}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}, {0, 1, 2, 3}, k + 256));
+    }
     std::default_random_engine rng(0);
 
     // unary ops
@@ -11888,6 +12014,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_moe_reduce(2048, 16, 32, false, true));
 
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1, 1));
+    for (uint32_t seed : {1u, 2u, 3u}) {
+        test_cases.emplace_back(new test_gated_delta_net_tree(4, 16, 16, 1, 2, false, seed));
+        test_cases.emplace_back(new test_gated_delta_net_tree(16, 128, 97, 3, 3, false, seed));
+        test_cases.emplace_back(new test_gated_delta_net_tree(4, 64, 33, 1, 1, true, seed));
+        for (ggml_type pt : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+            test_cases.emplace_back(new test_gated_delta_net_tree(16, 128, 41, 3, 4, false, seed, pt));
+        }
+    }
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, true, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 16, 1, 1, 1, false, true));
@@ -11975,6 +12109,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // specexec draft/verify attention on Qwen3.8-27B: D 256, 4 KV heads x GQA 6, heads interleaved in the cache
+    // (permute), 8-64 query rows (tree levels and verification), contexts of 8k-56k
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t kv : {8192, 26624, 57344}) {
+            for (int64_t nb : {8, 16, 32, 64}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32, t, t, {0, 2, 1, 3}));
+            }
+        }
+    }
+
+    // specexec-hybrid's Q2_K draft (Qwen3.8-27B): FFN gate/up and down, GDN qkv; a draft level is 8 rows.
+    // The single matrices fit the 4070's 36 MB L2 across reruns; the 4x-wide ones (117, 94 MB) stream from DRAM like the forward
+    for (int64_t n : {1, 4, 8, 16}) {
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{17408, 5120}, {5120, 17408}, {10240, 5120}, {4*17408, 5120}, {4*5120, 17408}, {6144, 5120}, {5120, 6144}, {12288, 5120}, {1024, 5120}, {48, 5120}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
