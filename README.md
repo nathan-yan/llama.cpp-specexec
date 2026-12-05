@@ -1,132 +1,80 @@
-# llama.cpp
-
-![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
-
+# llama.cpp-specexec
 <div align="center">
 
-<b>LLM inference in C/C++</b>
+<img width="1946" height="604" alt="qwen-demo-side-by-side" src="https://github.com/user-attachments/assets/c762cdaf-ccce-42d8-92fd-5353888ff7ab" />
+
+<b>A vibe-coded [llama.cpp](https://github.com/ggml-org/llama.cpp) fork for Speculative Execution</b>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*&color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v0)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
-
-[ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/issues?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3Aallozaur%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Alhez%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
 
 </div>
 
 ## Quick start
+### Requirements
+- An NVIDIA GPU with 12 GB of VRAM (tested on an RTX 4070) and the CUDA toolkit.
+  - The server uses almost all available VRAM, so if you're trying this out on Windows WSL or have other apps open, I'd recommend reducing the context (`-c` flag) to something lower to give more headroom.
+- About 10 GB of free system RAM: the 9.4 GB residual is pinned host memory and streamed to the GPU on for verification. Verification is bottlenecked by the PCIe link.
+- Linux (tested under WSL2 and Ubuntu Server 26.04.1 LTS).
+### 1. Build the server
+```bash
+git clone -b verify-extras https://github.com/nathan-yan/llama.cpp-specexec
+cd llama.cpp-specexec
+cmake -B build -DGGML_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target llama-specexec-server -j
+```
+### 2. Download the model files
+```bash
+hf download nathancy/Qwen3.8-27B-Q4_K_M_ish-specexec --local-dir qwen3.8-27b-specexec
+```
+| File | What it is | Size | Where it's resident |
+| --- | --- | --- | --- |
+| `qwen3.8-27b-draft-IQ2_KTP.gguf` | The draft | 8.8 GB | VRAM |
+| `qwen3.8-27b-target-residual-Q2K-HQ2K.gguf` | The target residual (target = draft + residual) | 9.4 GB | RAM |
+| `lora/mixdown-r64.gguf` | The draft's `down_proj` LoRA (optional; improves drafting slightly) | 98 MB | VRAM |
+| `vocab-rank-mix-v1.txt` | Token ranking for the reduced draft vocabulary | 1.6 MB | read at startup only |
 
-A few options to get `llama.cpp` installed on your machine:
+### 3. Start the server
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+M=qwen3.8-27b-specexec   # or wherever you downloaded the HF files to
+H=127.0.0.1
+P=8080
+LLAMA_ATTN_ROT_DISABLE=1 ./llama.cpp-specexec/build/bin/llama-specexec-server \
+  -m $M/qwen3.8-27b-target-residual-Q2K-HQ2K.gguf -md $M/qwen3.8-27b-draft-IQ2_KTP.gguf \
+  --lora $M/lora/mixdown-r64.gguf \
+  --stream --residual --residual-head --mtp --min-gain 0.5 --budget 128 --depth 33 \
+  -c 57344 -ctk q8_0 -ctv q8_0 --pool-type q8_0 --pool 16 --chunk 256 \
+  --resident 0 --resident-margin 768 --mtp-len 2 --width 4 --rows 8 \
+  --extra 256 --extra-rows 128 --elastic --resident-extra-rows 64 --extra-ctx-full 16384 --extra-ctx-off 32768 \
+  --draft-vocab $M/vocab-rank-mix-v1.txt --draft-vocab-n 98304 --draft-temp 0.5 --draft-temp-sampled 0.7 \
+  --host $H --port $P --alias qwen3.8-27b-specexec
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+This is the configuration all results below were measured with. `-c 57344` is the largest context that fits in 12 GB. `--elastic` already keeps target layers in the VRAM currently unused by the KV cache, and moves them back to streaming as the cache grows. If you can get away with less context, a smaller `-c` with `--resident auto` will keep a calculated fixed set of target layers in VRAM no matter what.
 
-Once installed:
+### 4. Send requests
 
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
+The server speaks the OpenAI API (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, streaming supported), so any OpenAI-compatible client works:
 
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "qwen3.8-27b-specexec",
+  "messages": [{"role": "user", "content": "Explain why the sky is blue."}],
+  "temperature": 1.0, "top_k": 20, "top_p": 0.95
+}'
 ```
-
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
 
 ## Description
+This is the repo which implements a modified OpenAI-compatible completions API on top of llama.cpp for Speculative Execution. It is a companion repository to [huggingface:nathancy/Qwen3.8-27B-Q4_K_M_ish-specexec](https://huggingface.co/nathancy/Qwen3.8-27B-Q4_K_M_ish-specexec#target-model-quality), which contains the model card and weights for a quant of Qwen3.8-27B with roughly equal quality to Q4_K_M but runs up to 2x faster than traditional speculative decoding strategies on cards with limited VRAM.
 
-The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
-a wide range of hardware - locally and in the cloud.
-
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
-
-The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
+Please refer to the huggingface repo for more details.
 
 ## Supported backends
-
-| Backend | Target devices |
-| --- | --- |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [CANN](docs/build.md#cann) | Ascend NPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [Hexagon](docs/backend/snapdragon/README.md) | Snapdragon |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel GPU |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [WebGPU](docs/build.md#webgpu) | All |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
-
-## Documentation
-
-#### Tools
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+I've only tested this on CUDA (WSL + Ubuntu Server 26.04.1 LTS) with NVIDIA GPUs. While it's likely that SpecExec would work well with other backends that llama.cpp supports, there are no guarantees.
 
 ## Acknowledgements
 
+- [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) - LLM inference in C/C++. This repo is forked from llama.cpp
 - [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
 - [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
 - [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
