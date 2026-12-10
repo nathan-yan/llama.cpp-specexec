@@ -1,8 +1,11 @@
 // llama-specexec-hybrid: the engine (engine.h) from the command line. One prompt (-p / -f), or a
 // JSONL benchmark (--bench), plus the research modes: --kl-base, --kl-text, --check-serial, --check-greedy,
 // --tree-survey, --accept-ratio, --dist-dump.
+//
+// --dflash: DDTree mode (dflash.h), a DFlash2 draft's DDTree in place of the drafter (--dd-budget, --dd-temp,
+// --dd-no-noise), for the same benchmarks and request settings as specexec.
 
-#include "engine.h"
+#include "dflash.h"
 
 // the target's own greedy decoding with stock llama.cpp (llama_context, llama_decode)
 static std::vector<llama_token> stock_greedy(llama_model * model, const std::vector<llama_token> & prompt, int n_gen, int n_ctx,
@@ -81,7 +84,7 @@ static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama
         b.rows.clear();
         for (int r = first; r < (int) n_ctx - 1; ++r) b.rows.push_back(r);
         tgt.run(b);
-        ggml_backend_tensor_get(st.lgall, lg.data(), 0, lg.size() * sizeof(float));
+        st.get_full(lg, lg.size() / ggml_nelements(st.lg0));
 
         std::vector<acc_t> part(n_thr);
         std::vector<std::thread> th;
@@ -187,7 +190,7 @@ static void kl_text_eval(target_t & tgt, streamer_t & st, memory_t & mem, const 
         b.rows.clear();
         for (int r = 0; r < R; ++r) b.rows.push_back(r);
         tgt.run(b);
-        ggml_backend_tensor_get(st.lgall, lg.data(), 0, lg.size() * sizeof(float));
+        st.get_full(lg, lg.size() / ggml_nelements(st.lg0));
         if (out) {
             std::fwrite(tok.data(), 4, n_ctx, out);
         } else {
@@ -242,7 +245,8 @@ static void kl_text_eval(target_t & tgt, streamer_t & st, memory_t & mem, const 
 }
 
 int main(int argc, char ** argv) {
-    args_t args = parse(argc, argv);
+    ddtree_opts_t dd;
+    args_t args = parse(argc, argv, [&](const std::string & s, const std::function<std::string()> & next) { return ddtree_arg(dd, s, next); });
     static bool log_all = args.log;
     llama_log_set([](ggml_log_level level, const char * text, void *) {
         if (log_all || level >= GGML_LOG_LEVEL_WARN) fputs(text, stderr);
@@ -251,7 +255,10 @@ int main(int argc, char ** argv) {
     ggml_backend_load_all();
 
     engine_t eng;
+    dflash_t df;
+    if (!dd.path.empty()) ddtree_prepare(eng, args, df, dd);
     eng.load(args);
+    if (!dd.path.empty()) ddtree_attach(eng, df, dd);
     const llama_vocab * vocab = eng.vocab;
     std::vector<llama_token> prompt = tokenize(vocab, args.chat ? chat_text(args.prompt) : args.prompt, !args.chat);
     if (args.bench.empty()) fprintf(stderr, "prompt: %zu tokens\n", prompt.size());
@@ -277,6 +284,8 @@ int main(int argc, char ** argv) {
         long guess2 = 0, guess2_hit = 0, lvl_fwd = 0, lvl_nodes = 0;
         long ext = 0, ext_mtp = 0, ext_acc = 0, vrows = 0, spec_steps = 0, spec_hit[6] = {}, adapt = 0;
         int n = 0;
+        FILE * q_out = args.q_dump.empty() ? nullptr : fopen(args.q_dump.c_str(), "w");
+        if (!args.q_dump.empty() && !q_out) DIE("cannot write %s", args.q_dump.c_str());
         while (std::getline(f, line)) {
             if (line.empty()) continue;
             const nlohmann::json j = nlohmann::json::parse(line);
@@ -296,6 +305,11 @@ int main(int argc, char ** argv) {
             const std::string lerr = eng.check(lp);
             if (!lerr.empty()) DIE("bench %s: %s", name.c_str(), lerr.c_str());
             const gen_t g = eng.generate(pr, lp);
+            if (q_out) {
+                const nlohmann::json rec = {{"name", name}, {"prompt", pr}, {"output", g.out}, {"q", g.qs}};
+                fprintf(q_out, "%s\n", rec.dump().c_str());
+                fflush(q_out);
+            }
             uint64_t hash = 0;
             for (int32_t t : g.out) hash = mix64(hash ^ (uint64_t) (uint32_t) t);
             if (g_dist) {
@@ -330,8 +344,8 @@ int main(int argc, char ** argv) {
                    (double) spec_hit[0] / spec_steps, (double) spec_hit[1] / spec_steps, (double) spec_hit[2] / spec_steps,
                    (double) spec_hit[3] / spec_steps, (double) spec_hit[4] / spec_steps, (double) spec_hit[5] / spec_steps, spec_steps);
         }
-        printf("bench mtp: second guesses %ld run, %ld in the first guess's top-k; %.2f nodes per level forward\n",
-               guess2, guess2_hit, lvl_fwd ? (double) lvl_nodes / lvl_fwd : 0.0);
+        printf("bench mtp: second guesses %ld run, %ld in the first guess's top-k; %.2f nodes per level forward, %.2f padding rows\n",
+               guess2, guess2_hit, lvl_fwd ? (double) lvl_nodes / lvl_fwd : 0.0, g_n_level ? (double) g_n_dummy / g_n_level : 0.0);
         printf("bench total: %d prompts, %ld tokens in %.1f s: %.2f tok/s (mean of prompts %.2f); %.2f acc/step over %ld steps; "
                "per step draft %.1f ms (%.2f forwards of %.1f ms), target %.1f ms; agree %.4f; mtp guesses = top-1 %.3f; orphaned pops/step %.2f\n",
                n, tok, t_gen, tok / t_gen, n ? sum_tps / n : 0.0, steps ? (double) acc / steps : 0.0, steps,

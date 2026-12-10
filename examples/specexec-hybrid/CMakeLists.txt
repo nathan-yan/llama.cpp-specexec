@@ -1,9 +1,9 @@
 set(TARGET llama-specexec-hybrid)
-add_executable(${TARGET} specexec-hybrid.cpp engine.h)
+add_executable(${TARGET} specexec-hybrid.cpp engine.h dflash.h)
 install(TARGETS ${TARGET} RUNTIME)
-# builds its own graphs over llama_model's tensors, so it reads the internal headers
-target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
-target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
+# builds its own graphs over llama_model's tensors, so it reads the internal headers; common for --dflash
+target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor ${PROJECT_SOURCE_DIR}/common)
+target_link_libraries(${TARGET} PRIVATE llama-common llama ggml ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 # NVTX ranges (draft, verify, ...) for nsys; header-only, inert without a profiler attached
 find_package(CUDAToolkit QUIET)
@@ -22,10 +22,23 @@ target_compile_features(${TARGET} PRIVATE cxx_std_17)
 
 # OpenAI-compatible server over the same engine, reusing llama-server's HTTP, templating and chat parsing
 set(TARGET llama-specexec-server)
-add_executable(${TARGET} specexec-server.cpp engine.h)
+add_executable(${TARGET} specexec-server.cpp engine.h dflash.h)
 install(TARGETS ${TARGET} RUNTIME)
 target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/common)
 target_link_libraries(${TARGET} PRIVATE llama-server-impl llama ggml ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+if (CUDAToolkit_FOUND)
+    target_compile_definitions(${TARGET} PRIVATE SPECEXEC_NVTX)
+    target_include_directories(${TARGET} PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+    target_link_libraries(${TARGET} PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# DDTree drafting (a best-first tree over a DFlash2 draft's block lattice) verified by the engine's streamed target
+set(TARGET llama-specexec-ddtree)
+add_executable(${TARGET} ddtree.cpp engine.h dflash.h)
+install(TARGETS ${TARGET} RUNTIME)
+target_include_directories(${TARGET} PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor ${PROJECT_SOURCE_DIR}/common)
+target_link_libraries(${TARGET} PRIVATE llama-common llama ggml ${CMAKE_THREAD_LIBS_INIT})
 target_compile_features(${TARGET} PRIVATE cxx_std_17)
 if (CUDAToolkit_FOUND)
     target_compile_definitions(${TARGET} PRIVATE SPECEXEC_NVTX)

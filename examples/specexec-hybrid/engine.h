@@ -24,6 +24,8 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-alloc.h"
+#include "ggml-cpu.h"
+#include "ggml-cuda.h"
 #include "gguf.h"
 #include <nlohmann/json.hpp>
 
@@ -282,6 +284,19 @@ static int32_t sample_kept(const std::vector<std::pair<float, int32_t>> & c, int
     return best;
 }
 
+// a draft forward's inputs (graph inputs placed on the GPU, noise columns) are copied on the compute stream without
+// a synchronize per copy: g_upload_async is set only while forward() prepares its inputs, so the streamer's own
+// uploads (another stream) stay synchronous. The host data may be pageable: such a copy returns once it is staged
+static ggml_backend_t g_gpu_async   = nullptr;
+static bool           g_upload_async = false;
+static void set_tensor(ggml_tensor * t, const void * data, size_t off, size_t bytes) {
+    if (g_upload_async && g_gpu_async && t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+        ggml_backend_tensor_set_async(g_gpu_async, t, data, off, bytes);
+    } else {
+        ggml_backend_tensor_set(t, data, off, bytes);
+    }
+}
+
 // one net's copy of the noise in VRAM, [n, R] f32, row j of a column for token order[j] (the draft's cut head).
 // A column is ~100k hashes and logs (~0.5 ms with 8 threads) and is needed the first time a forward reaches its
 // position, with the GPU idle; positions grow within a request, so a worker thread makes the next ones while
@@ -366,13 +381,13 @@ struct noise_tab_t {
         dev_pos.assign(noise_t::R, -1);
         if (!worker.joinable()) worker = std::thread([this] { work(); });
     }
-    // each position's column, uploaded if stale; all of them must fit in the ring together. Rows more than R - 1
-    // behind the newest are clamped to the window's start: they are padding (a level's dummy rows at position 0)
-    // or rows whose argmax is not used (a prefill's earlier rows, kept for their hidden states)
+    // each position's column, uploaded if stale; all of them must fit in the ring together. -1 (a level's padding
+    // rows) takes the newest position's column, already uploaded; rows more than R - 1 behind the newest are clamped
+    // to the window's start: their argmax is not used (a prefill's earlier rows, kept for their hidden states)
     std::vector<int32_t> slots(std::vector<int64_t> pos) {
         int64_t mx = 0;
         for (int64_t p : pos) mx = std::max(mx, p);
-        for (int64_t & p : pos) p = std::max(p, mx - (noise_t::R - 1));
+        for (int64_t & p : pos) p = p < 0 ? mx : std::max(p, mx - (noise_t::R - 1));   // -1: don't care
         const int n = (int) tab->ne[0];
         std::vector<int32_t> s(pos.size());
         std::unique_lock<std::mutex> l(mu);
@@ -387,7 +402,7 @@ struct noise_tab_t {
                 const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
                 auto it = ready.find(pos[i]);
                 if (it != ready.end() && it->second.seed == g_noise.seed && it->second.T == g_noise.T) {
-                    ggml_backend_tensor_set(tab, it->second.v.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
+                    set_tensor(tab, it->second.v.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
                     ready.erase(it);
                     g_noise.n_ahead++;
                 } else {
@@ -395,7 +410,7 @@ struct noise_tab_t {
                     tmp.resize(n);
                     fill(g_noise, pos[i], tmp.data(), 8);
                     l.lock();
-                    ggml_backend_tensor_set(tab, tmp.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
+                    set_tensor(tab, tmp.data(), (size_t) slot * tab->nb[1], (size_t) n * sizeof(float));
                 }
                 dev_pos[slot] = pos[i];
                 g_noise.n_rows++;
@@ -445,8 +460,17 @@ struct net_t {
     // adds the base net's own (the draft's weights, already in VRAM)
     const net_t * base = nullptr;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> base_w;
+    // --residual-shared: target matrices that are the draft's own (no residual): their product is the base's
+    // alone, and the streamer never copies them
+    std::unordered_set<const ggml_tensor *> shared_w;
 
     noise_tab_t * noise = nullptr;           // --temp
+
+    // the token embeddings as a CUDA tensor over the same pinned host memory (zero-copy): the few rows a forward
+    // looks up are read over PCIe by the GPU, so the forward is one CUDA graph instead of a CPU lookup before it and
+    // one before each MTP step, each a GPU -> host -> GPU round trip of ~150 us
+    ggml_tensor * tok_embd_dev = nullptr;
+    ggml_tensor * embd() const { return tok_embd_dev ? tok_embd_dev : lm->tok_embd; }
 
     ggml_tensor * delta(ggml_context * ctx, ggml_tensor * y, const lora_t::ab_t & w, ggml_tensor * ax) const {
         return ggml_add(ctx, y, ggml_mul_mat(ctx, w.b, ax));
@@ -455,6 +479,10 @@ struct net_t {
     // w x (+ the LoRA delta of w); `wc` is the tensor actually multiplied, w or its staged copy.
     // use_lora false: the bare product, which is what a --residual target adds (the LoRA is the draft's alone)
     ggml_tensor * mm(ggml_context * ctx, ggml_tensor * w, ggml_tensor * wc, ggml_tensor * x, bool use_lora = true) const {
+        if (base && shared_w.count(w)) {
+            ggml_tensor * bw = base_w.at(w);
+            return base->mm(ctx, bw, bw, x, false);
+        }
         ggml_tensor * y = mul_w(ctx, wc, x);
         if (base) {
             auto bt = base_w.find(w);
@@ -503,6 +531,37 @@ struct net_t {
         head_tok = ids;
     }
 
+    // --draft-vocab under --residual-head: the head's rows reordered in place, the cut's tokens first (in ids order)
+    // and then the others by id, so the cut head is a view of its first rows rather than a copy (the copy's VRAM,
+    // ~280 MiB at 96k rows, goes to target layers). The target's residual head must get the same order, and its rows
+    // be read back through the permutation returned (row -> token)
+    std::vector<int32_t> view_head(const std::vector<int32_t> & ids, ggml_backend_buffer_type_t buft) {
+        ggml_tensor * W = m().output;
+        if (!W->buffer || ggml_backend_buffer_is_host(W->buffer)) DIE("--draft-vocab needs the draft's lm_head in VRAM");
+        const int64_t V = W->ne[1];
+        const size_t rb = W->nb[1];
+        std::vector<int32_t> perm = ids;
+        std::vector<bool> in(V, false);
+        for (int32_t t : ids) {
+            if (t < 0 || t >= V) DIE("--draft-vocab: token %d outside the lm_head", t);
+            in[t] = true;
+        }
+        for (int32_t t = 0; t < V; ++t) if (!in[t]) perm.push_back(t);
+        std::vector<uint8_t> old(ggml_nbytes(W)), rows(ggml_nbytes(W));
+        ggml_backend_tensor_get(W, old.data(), 0, old.size());
+        for (int64_t i = 0; i < V; ++i) memcpy(rows.data() + i * rb, old.data() + (size_t) perm[i] * rb, rb);
+        ggml_backend_tensor_set(W, rows.data(), 0, rows.size());
+        ggml_init_params ip = { 2 * ggml_tensor_overhead(), nullptr, true };
+        head_ctx = ggml_init(ip);
+        head     = ggml_new_tensor_2d(head_ctx, W->type, W->ne[0], (int64_t) ids.size());
+        head_ids = ggml_new_tensor_2d(head_ctx, GGML_TYPE_I32, 1, (int64_t) ids.size());
+        if (ggml_backend_tensor_alloc(W->buffer, head, W->data) != GGML_STATUS_SUCCESS) DIE("--draft-vocab: head view failed");
+        head_buf = ggml_backend_alloc_ctx_tensors_from_buft(head_ctx, buft);   // head_ids only: head is already placed
+        ggml_backend_tensor_set(head_ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+        head_tok = ids;
+        return perm;
+    }
+
     // Linears of one input whose weights lie back to back in one buffer (same type and row size)
     // run as one product over a tensor spanning them: one kernel and one quantization of the input
     // instead of one per linear. Keyed by the first weight; staged copies never qualify.
@@ -542,6 +601,15 @@ struct net_t {
     std::vector<ggml_tensor *> mm_shared(ggml_context * ctx, const std::vector<ggml_tensor *> & ws,
                                          const std::vector<ggml_tensor *> & wcs, ggml_tensor * x, bool use_lora = true) const {
         const int64_t n = x->ne[1];
+        if (base) {
+            bool any = false;
+            for (ggml_tensor * w : ws) any = any || shared_w.count(w);
+            if (any) {   // the target has no LoRA, so each product alone loses nothing
+                std::vector<ggml_tensor *> ys;
+                for (size_t i = 0; i < ws.size(); ++i) ys.push_back(mm(ctx, ws[i], wcs[i], x, false));
+                return ys;
+            }
+        }
         ggml_tensor * F = nullptr;                                            // [sum of rows, n]
         auto fit = fused.find(ws[0]);
         if (fit != fused.end() && wcs == ws) F = ggml_mul_mat(ctx, fit->second, x);
@@ -806,6 +874,7 @@ struct batch_t {
                                               // committed state
     std::vector<int32_t> tree;                // 4 per token, see ggml_gated_delta_net_tree
     int n_stack = 0;
+    int n_dummy = 0;                          // the last n_dummy rows are a level's padding (outputs unused)
     std::vector<int32_t> conv_idx;            // 4 per token: rows of [3 conv rows per source | token inputs]
     std::vector<int32_t> out_conv_idx;        // 3 per output state, same rows
     bool to_pool = false;                     // output states go to pool slots (else: committed, one)
@@ -836,6 +905,12 @@ static float g_draft_temp = 1.0f;
 static float g_draft_temp_tie = -1.0f;   // --draft-temp-tie: temperature when the top two tie (<0: same as --draft-temp)
 static FILE * g_spec = nullptr;   // --spec-dump: per step, the reached pair and the candidates for it
 static FILE * g_dist = nullptr;   // --dist-dump: keeps each row's unsharpened top-k
+// SPX_RELAX_DUMP=FILE: every verified tree with each node's kept set (raw logit, token, its noise) for offline
+// study of lossy acceptance rules (research/scripts/relax_sim.py, relax_mc.py)
+static FILE * g_relax = nullptr;
+struct kept_t { float l; int32_t t; float g; };
+// the target's kept sets are recorded per verified row: SPX_RELAX_DUMP, --relax-gain / --relax-const, --q-dump
+static bool g_kept_on = false;
 static FILE * g_dist_h = nullptr; // --dist-dump: <path>.h.bin, per record the draft's then the target's normed hidden state (f32)
 static void sharpen_top_lp(std::vector<float> & lp, int topk, float T) {
     for (size_t r = 0; r + topk <= lp.size(); r += topk) {
@@ -872,6 +947,7 @@ struct result_t {
     std::vector<int32_t> mtp_tok;             // --mtp: per row and j, the token the MTP block was given
     std::vector<int32_t> mtp_guess;           // and its argmax: the guess for that token's successor
     std::vector<int32_t> mtp_guess2;          // --mtp-len 2: per row, the guess for the guess's successor
+    std::vector<std::vector<kept_t>> dkept;   // SPX_RELAX_DUMP: per row, the draft's kept set (raw logit, token, noise)
 };
 
 struct inputs_t {
@@ -938,7 +1014,7 @@ static host_inputs_t host_inputs(const batch_t & b, const shape_t & sh) {
 }
 
 static void upload(ggml_tensor * t, const void * data, size_t bytes) {
-    if (t && bytes) ggml_backend_tensor_set(t, data, 0, bytes);
+    if (t && bytes) set_tensor(t, data, 0, bytes);
 }
 
 template <typename T> static void upload(ggml_tensor * t, const std::vector<T> & v) {
@@ -970,6 +1046,14 @@ static ggml_tensor * l2(ggml_context * c, ggml_tensor * x, float eps) {
 using staged_t = std::unordered_map<const ggml_tensor *, ggml_tensor *>;
 
 // one decoder layer; `staged` maps streamed weights to their copies in VRAM
+// SPX_DUMMY_STATE=1: padding rows read and write the scratch pool slots' GatedDeltaNet states, as before
+static const bool g_dummy_state = getenv("SPX_DUMMY_STATE") != nullptr;
+// level forwards' padding rows, summed (for the mean per forward)
+static long g_n_dummy = 0, g_n_level = 0;
+
+// fused tree conv (ggml_ssm_conv_tree) in level forwards; SPX_NO_CONV_TREE=1 builds the unfused ops
+static const bool g_conv_tree = getenv("SPX_NO_CONV_TREE") == nullptr;
+
 static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t & net, const memory_t & mem, int il,
                                  ggml_tensor * x, const inputs_t & in, const shape_t & sh, const staged_t * staged) {
     const hparams_t & hp = net.hp;
@@ -1008,11 +1092,17 @@ static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t
 
         // causal conv over each token's three predecessors along its path: gather the
         // windows from [source conv rows | token inputs], then a length-4 ssm_conv per token
+        ggml_tensor * conv;
+        if (sh.n_src > 0 && sh.n_out > 0 && sh.to_pool && g_conv_tree) {
+            // the same in one kernel (a level forward: sources and outputs in the pool)
+            conv = ggml_ssm_conv_tree(c, mem.pconv[il], ggml_reshape_2d(c, L.ssm_conv1d, 4, hp.conv_ch), qkv,
+                                      in.src_conv, in.conv_idx, in.out_conv_idx, in.slots_conv);
+        } else {
         ggml_tensor * src = sh.n_src > 0 ? ggml_get_rows(c, mem.pconv[il], in.src_conv) : mem.conv[il];
         ggml_tensor * X   = ggml_concat(c, src, qkv, 1);                       // [conv_ch, R + n]
         ggml_tensor * win = ggml_get_rows(c, X, in.conv_idx);                  // [conv_ch, 4n]
         win = ggml_cont(c, ggml_permute(c, ggml_reshape_3d(c, win, hp.conv_ch, 4, n), 1, 0, 2, 3));
-        ggml_tensor * conv = ggml_silu(c, ggml_reshape_2d(c, ggml_ssm_conv(c, win, L.ssm_conv1d), hp.conv_ch, n));
+        conv = ggml_silu(c, ggml_reshape_2d(c, ggml_ssm_conv(c, win, L.ssm_conv1d), hp.conv_ch, n));
         if (sh.n_out > 0) {
             ggml_tensor * o = ggml_get_rows(c, X, in.out_conv_idx);            // [conv_ch, 3*n_out]
             if (sh.to_pool) {
@@ -1020,6 +1110,7 @@ static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t
             } else {
                 ggml_build_forward_expand(gf, ggml_cpy(c, o, mem.conv[il]));
             }
+        }
         }
 
         const size_t nb1 = conv->nb[1];
@@ -1087,6 +1178,68 @@ static ggml_tensor * build_layer(ggml_context * c, ggml_cgraph * gf, const net_t
     return ggml_add(c, cur, res);
 }
 
+// --mtp-from: a draft without an MTP block (unsloth's UD files have none) takes layer n_layer of another GGUF of the
+// same architecture, e.g. the residual's (a copy of the target's MTP block), into its own VRAM buffer. The engine
+// builds its graphs from llama_layer fields, so appending the layer is all it needs.
+static void attach_mtp(net_t & net, const std::string & path, ggml_backend_buffer_type_t buft) {
+    llama_model & M = const_cast<llama_model &>(net.m());
+    const int il = net.hp.n_layer;
+    if ((int) M.layers.size() != il) DIE("--mtp-from: the draft already has %zu layers (an MTP block?)", M.layers.size());
+    ggml_context * meta = nullptr;
+    gguf_init_params gp = { true, &meta };
+    gguf_context * g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) DIE("--mtp-from: cannot read %s", path.c_str());
+    const std::string pre = "blk." + std::to_string(il) + ".";
+    ggml_init_params ip = { 64*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    std::vector<std::pair<ggml_tensor *, size_t>> src;   // tensor, file offset of its data
+    for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
+        const char * name = gguf_get_tensor_name(g, i);
+        if (strncmp(name, pre.c_str(), pre.size()) != 0) continue;
+        ggml_tensor * t = ggml_dup_tensor(ctx, ggml_get_tensor(meta, name));
+        ggml_set_name(t, name);
+        src.push_back({t, gguf_get_data_offset(g) + gguf_get_tensor_offset(g, i)});
+    }
+    if (src.empty()) DIE("--mtp-from: %s has no %s* tensors", path.c_str(), pre.c_str());
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+    if (!buf) DIE("--mtp-from: allocation failed");
+    FILE * f = fopen(path.c_str(), "rb");
+    if (!f) DIE("--mtp-from: cannot open %s", path.c_str());
+    std::vector<uint8_t> data;
+    for (auto & [t, off] : src) {
+        data.resize(ggml_nbytes(t));
+        if (fseeko(f, (off_t) off, SEEK_SET) != 0 || fread(data.data(), 1, data.size(), f) != data.size()) DIE("--mtp-from: read failed");
+        ggml_backend_tensor_set(t, data.data(), 0, data.size());
+    }
+    fclose(f);
+    auto get = [&](const char * s, bool required = true) {
+        ggml_tensor * t = ggml_get_tensor(ctx, (pre + s).c_str());
+        if (!t && required) DIE("--mtp-from: %s has no %s%s", path.c_str(), pre.c_str(), s);
+        return t;
+    };
+    llama_layer L{};
+    L.attn_norm              = get("attn_norm.weight");
+    L.attn_post_norm         = get("post_attention_norm.weight");
+    L.wq                     = get("attn_q.weight");
+    L.wk                     = get("attn_k.weight");
+    L.wv                     = get("attn_v.weight");
+    L.wo                     = get("attn_output.weight");
+    L.attn_q_norm            = get("attn_q_norm.weight");
+    L.attn_k_norm            = get("attn_k_norm.weight");
+    L.ffn_gate               = get("ffn_gate.weight");
+    L.ffn_up                 = get("ffn_up.weight");
+    L.ffn_down               = get("ffn_down.weight");
+    L.nextn.eh_proj          = get("nextn.eh_proj.weight");
+    L.nextn.enorm            = get("nextn.enorm.weight");
+    L.nextn.hnorm            = get("nextn.hnorm.weight");
+    L.nextn.shared_head_norm = get("nextn.shared_head_norm.weight", false);
+    M.layers.push_back(L);
+    fprintf(stderr, "mtp: block %d from %s (%zu tensors, %.0f MiB)\n", il, path.c_str(), src.size(),
+            ggml_backend_buffer_get_size(buf) / 1048576.0);
+    gguf_free(g);
+    ggml_free(meta);   // ctx and buf stay: the draft uses them for the rest of the run
+}
+
 // the MTP block (layer n_layer) on hidden states h [n_embd, n] (after output_norm) and the next
 // tokens' ids: its K/V go to the MTP cache; returns the normed state the lm_head reads
 static ggml_tensor * mtp_block(ggml_context * c, ggml_cgraph * gf, const net_t & net, const memory_t & mem,
@@ -1094,7 +1247,7 @@ static ggml_tensor * mtp_block(ggml_context * c, ggml_cgraph * gf, const net_t &
     const hparams_t & hp = net.hp;
     const int il = hp.n_layer;
     const llama_layer & L = net.m().layers[il];
-    ggml_tensor * e = ggml_get_rows(c, net.m().tok_embd, tok);
+    ggml_tensor * e = ggml_get_rows(c, net.embd(), tok);
     ggml_tensor * x = ggml_concat(c, rms(c, e, L.nextn.enorm, hp.eps), rms(c, h, L.nextn.hnorm, hp.eps), 0);
     x = net.mm(c, L.nextn.eh_proj, L.nextn.eh_proj, x);
     x = build_layer(c, gf, net, mem, il, x, in, sh, nullptr);
@@ -1160,6 +1313,10 @@ struct graph_cache_t {
     inputs_t in, mtp_in, mtp_in2;
     std::vector<ggml_tensor *> outs;
     long n_reused = 0, n_built = 0;
+    // a scheduler of its own (level forwards): no other graph takes it, so the graph stays allocated and its CUDA
+    // graph unchanged; otherwise the net's, shared with the chain and MTP-commit forwards
+    ggml_backend_sched_t sched = nullptr;
+    const void * sched_graph = nullptr;
 };
 
 static ggml_context * arena_ctx(std::vector<uint8_t> & arena, int max_nodes) {
@@ -1169,10 +1326,37 @@ static ggml_context * arena_ctx(std::vector<uint8_t> & arena, int max_nodes) {
     return ggml_init(ip);
 }
 
+// net.tok_embd_dev, when the embeddings are in pinned host memory the GPU can map
+static void zero_copy_embd(net_t & net) {
+    ggml_tensor * t = net.lm->tok_embd;
+    if (!t->buffer || !ggml_backend_buffer_is_host(t->buffer) || strcmp(ggml_backend_buffer_name(t->buffer), "CUDA_Host") != 0) return;
+    ggml_backend_buffer_t buf = ggml_backend_cuda_buffer_from_host_ptr(0, t->data, ggml_nbytes(t));
+    if (!buf) { fprintf(stderr, "draft: token embeddings not mapped into the GPU's address space; looked up on the CPU\n"); return; }
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context * c = ggml_init(ip);
+    ggml_tensor * d = ggml_new_tensor(c, t->type, GGML_MAX_DIMS, t->ne);
+    ggml_set_name(d, "tok_embd_zc");
+    if (ggml_backend_tensor_alloc(buf, d, ggml_backend_buffer_get_base(buf)) != GGML_STATUS_SUCCESS) DIE("zero-copy embeddings");
+    net.tok_embd_dev = d;
+    fprintf(stderr, "draft: token embeddings read zero-copy from pinned host memory (%.0f MiB)\n", ggml_nbytes(t) / 1048576.0);
+}
+
 // the whole model as one graph through the scheduler (the draft, or a resident target).
 // `gc.arena` holds the graph's tensors: the CUDA backend keys its captured graphs by the first node's
 // address, so a forward rebuilt in the same arena with the same shapes replays its CUDA graph; with the
 // graph cache the same graph is kept and only its inputs are uploaded again
+// run once, ~2 ms into the next drafter forward over all the layers (from a helper thread, joined by
+// g_after_launch_join), then cleared: the streamer's prefetch goes here so its bulk copies (~9 ms) overlap that
+// forward's compute (~25 ms). They share the one H2D copy engine with the drafter's own uploads, which wait behind
+// whatever is queued: issued before the forward they would delay its inputs, issued after it (the scheduler returns
+// only when the forward is nearly done) the next forward's. The delay lets the forward's split inputs go first
+static std::function<void()> g_after_launch;
+static std::thread           g_after_launch_thread;
+static void g_after_launch_join() {
+    g_after_launch = nullptr;
+    if (g_after_launch_thread.joinable()) g_after_launch_thread.join();
+}
+
 static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, graph_cache_t & gc, timing_t * tm = nullptr) {
     const hparams_t & hp = net.hp;
     const llama_model & M = net.m();
@@ -1180,16 +1364,19 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
     const int n = sh.n, nr = sh.nr;
 
     const double t0 = now_s();
+    g_upload_async = true;
     // host-side values the inputs take, for a new graph or a cached one
     std::vector<int32_t> nslot;
     int n_n2 = 0, n_n3 = 0;
     if (net.noise) {
         std::vector<int64_t> np;
-        for (int r = 0; r < nr; ++r) np.push_back(b.pos[b.rows[r]] + 1);
+        // padding rows: -1, any column already on the GPU (their argmax is not used)
+        auto at = [&](int r, int d) -> int64_t { return r >= nr - b.n_dummy ? -1 : b.pos[b.rows[r]] + d; };
+        for (int r = 0; r < nr; ++r) np.push_back(at(r, 1));
         if (!b.mtp_cell.empty()) {
             n_n2 = (int) b.mtp_cell.size();
-            for (int r = 0; r < nr; ++r) for (int j = 0; j < b.mtp_k; ++j) np.push_back(b.pos[b.rows[r]] + 2);
-            if (!b.mtp_cell2.empty()) { n_n3 = nr; for (int r = 0; r < nr; ++r) np.push_back(b.pos[b.rows[r]] + 3); }
+            for (int r = 0; r < nr; ++r) for (int j = 0; j < b.mtp_k; ++j) np.push_back(at(r, 2));
+            if (!b.mtp_cell2.empty()) { n_n3 = nr; for (int r = 0; r < nr; ++r) np.push_back(at(r, 3)); }
         }
         nslot = net.noise->slots(np);
     }
@@ -1213,7 +1400,9 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
         (int64_t) b.mtp_cell.size(), (int64_t) b.mtp_cell2.size(), mi.sh.n_kv, mi2.sh.n_kv, (int64_t) nslot.size(),
         g_noise.cand(), g_noise.dtop_k, g_dist != nullptr, (int64_t) (intptr_t) net.out(), (int64_t) (intptr_t) net.lora,
         (int64_t) (intptr_t) (net.noise ? net.noise->tab : nullptr)};
-    const bool reuse = g_graph_cache && gc.c && gc.key == key && net.sched_graph == &gc;
+    ggml_backend_sched_t sched = gc.sched ? gc.sched : net.sched;
+    const void *& sched_graph  = gc.sched ? gc.sched_graph : net.sched_graph;
+    const bool reuse = g_graph_cache && gc.c && gc.key == key && sched_graph == &gc;
 
     ggml_context * c = nullptr;
     ggml_cgraph * gf = nullptr;
@@ -1228,7 +1417,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
         mi.in = gc.mtp_in; mi2.in = gc.mtp_in2;
         gc.n_reused++;
     } else {
-    if (net.sched_graph) { ggml_backend_sched_reset(net.sched); net.sched_graph = nullptr; }
+    if (sched_graph) { ggml_backend_sched_reset(sched); sched_graph = nullptr; }
     if (gc.c) { ggml_free(gc.c); gc.c = nullptr; }
     c = arena_ctx(gc.arena, GRAPH_MAX);
     gf = ggml_new_graph_custom(c, GRAPH_MAX, false);
@@ -1262,7 +1451,7 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
         }
     }
 
-    x = ggml_get_rows(c, M.tok_embd, tok);
+    x = ggml_get_rows(c, net.embd(), tok);
     for (int il = 0; il < hp.n_layer; ++il) {
         if (&net == g_skip_net && g_draft_skip[il]) continue;
         x = build_layer(c, gf, net, mem, il, x, in, sh, nullptr);
@@ -1343,8 +1532,22 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
     const double t1 = now_s();
 
     if (!reuse) {
-        if (!ggml_backend_sched_alloc_graph(net.sched, gf)) DIE("graph allocation failed");
-        net.sched_graph = &gc;
+        if (g_gpu_async) {
+            // inputs in VRAM, written by set_tensor on the compute stream: no CPU split copying them over first
+            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                ggml_tensor * nd = ggml_graph_node(gf, i);
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    ggml_tensor * sr = nd->src[j];
+                    if (sr && (sr->flags & GGML_TENSOR_FLAG_INPUT) && !sr->buffer) ggml_backend_sched_set_tensor_backend(sched, sr, g_gpu_async);
+                }
+            }
+        }
+        if (!ggml_backend_sched_alloc_graph(sched, gf)) DIE("graph allocation failed");
+        sched_graph = &gc;
+        if (gc.sched && gc.n_built == 1) {
+            fprintf(stderr, "draft: level forwards on their own scheduler (%.1f MiB compute buffer)\n",
+                    ggml_backend_sched_get_buffer_size(sched, ggml_backend_sched_get_backend(sched, 0)) / 1048576.0);
+        }
     }
     const double t2 = now_s();
 
@@ -1353,8 +1556,18 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
     if (mtp_tok) mtp_upload(mi);
     if (mtp_guess2) mtp_upload(mi2);
     if (mtp_hidx) upload(mtp_hidx, hidx);
-    if (nidx) upload(nidx, nslot);
-    if (ggml_backend_sched_graph_compute(net.sched, gf) != GGML_STATUS_SUCCESS) DIE("compute failed");
+    // candidate mode ranks on the host, so a forward without MTP rows leaves the noise columns unused
+    if (nidx && nidx->buffer) upload(nidx, nslot);
+    g_upload_async = false;
+    if (g_after_launch && ggml_graph_n_nodes(gf) >= 1000 && !g_after_launch_thread.joinable()) {
+        g_after_launch_thread = std::thread([f = std::move(g_after_launch)] {
+            std::this_thread::sleep_for(std::chrono::microseconds(2000));
+            f();
+        });
+        g_after_launch = nullptr;
+    }
+    if (ggml_backend_sched_graph_compute_async(sched, gf) != GGML_STATUS_SUCCESS) DIE("compute failed");
+    ggml_backend_sched_synchronize(sched);
 
     result_t r;
     if (b.topk == 0) {
@@ -1379,6 +1592,13 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
                 for (int j = 0; j < KD; ++j) cc.push_back({cv[(size_t) row * KD + j], ci[(size_t) row * KD + j]});
                 keep_set(cc, g_noise.dtop_k, g_noise.dtop_p, g_noise.T);
                 const int64_t pos = b.pos[b.rows[row]] + 1;
+                if (g_relax) {
+                    if (r.dkept.size() != (size_t) nr) r.dkept.assign(nr, {});
+                    for (const auto & [l, idx] : cc) {
+                        const int32_t t = net.head ? net.head_tok[idx] : idx;
+                        r.dkept[row].push_back({l, t, g_noise.at(pos, t)});
+                    }
+                }
                 sc.clear();
                 for (const auto & [l, idx] : cc) {
                     sc.push_back({g_noise.blind ? l / g_noise.T : l + g_noise.at(pos, net.head ? net.head_tok[idx] : idx), idx});
@@ -1418,8 +1638,8 @@ static result_t forward(net_t & net, const memory_t & mem, const batch_t & b, gr
     }
     const double t3 = now_s();
     if (!g_graph_cache) {
-        ggml_backend_sched_reset(net.sched);
-        net.sched_graph = nullptr;
+        ggml_backend_sched_reset(sched);
+        sched_graph = nullptr;
         ggml_free(c);
         gc.c = nullptr;
     }
@@ -1467,6 +1687,8 @@ struct streamer_t {
     int n_tail = 0;
     std::vector<ggml_backend_event_t>  ev_copied, ev_free;
     ggml_context * wctx = nullptr;
+    // copied units whose copies prefetch() issued ahead of the next forward (0: none)
+    int prefetched = 0;
 
     // persistent device tensors: activations, inputs, head outputs
     ggml_context * pctx = nullptr;
@@ -1484,10 +1706,34 @@ struct streamer_t {
     std::vector<float> logits0;
     // --residual-head: the draft's lm_head (in VRAM), which the streamed lm_head is a residual over
     ggml_tensor * head_base = nullptr;
+    // the head rows' tokens when both heads are stored permuted (net_t::view_head); empty: row = token
+    std::vector<int32_t> perm;
+    int32_t tok_of_row(int64_t r) const { return perm.empty() ? (int32_t) r : perm[r]; }
+    std::vector<std::vector<kept_t>> kept_rows;   // SPX_RELAX_DUMP: the last sampled forward's kept sets, by output row
+    // rows of V logits in head-row order, in place to token order
+    void unpermute(std::vector<float> & l) const {
+        if (perm.empty()) return;
+        const size_t V = perm.size();
+        std::vector<float> row(V);
+        for (size_t o = 0; o + V <= l.size(); o += V) {
+            for (size_t i = 0; i < V; ++i) row[perm[i]] = l[o + i];
+            std::copy(row.begin(), row.end(), l.begin() + o);
+        }
+    }
+    // the last forward's full logits (--kl-base, --accept-ratio): its first nr rows, in token order
+    void get_full(std::vector<float> & l, size_t nr) const {
+        l.resize(nr * ggml_nelements(lg0));
+        ggml_backend_tensor_get(lgall, l.data(), 0, l.size() * sizeof(float));
+        unpermute(l);
+    }
     // --kl-base: every output row's full logits (set n_full before init)
     int n_full = 0;
     ggml_tensor * lgall = nullptr;
     ggml_tensor * lg0 = nullptr;  // row 0's logits, all chunks
+    // DFlash drafting (llama-specexec-ddtree): the inputs of these layers for every token of a forward,
+    // [n_embd, n_max] per layer in feat (set feat_layers before init)
+    std::vector<int> feat_layers;
+    ggml_tensor * feat = nullptr;
 
     // n_resident layers (n_resident < 0: as many as fit in `budget` bytes, less what the streamer
     // allocates for itself) are copied into VRAM once and never streamed
@@ -1505,7 +1751,7 @@ struct streamer_t {
         for (const auto & [name, t] : M.tensors_by_name) {
             int il = -1;
             if (sscanf(name.c_str(), "blk.%d.", &il) != 1 || il < 0 || il >= hp.n_layer) continue;
-            if (t->buffer && ggml_backend_buffer_is_host(t->buffer)) host_w[il].push_back(t);
+            if (t->buffer && ggml_backend_buffer_is_host(t->buffer) && !net.shared_w.count(t)) host_w[il].push_back(t);
         }
         std::vector<size_t> layer_bytes(hp.n_layer, 0);
         for (int il = 0; il < hp.n_layer; ++il) {
@@ -1585,7 +1831,7 @@ struct streamer_t {
         tail_parts.assign(hp.n_layer, {});
         relayout();
 
-        ggml_init_params pp = { ggml_tensor_overhead() * 20, nullptr, true };
+        ggml_init_params pp = { ggml_tensor_overhead() * 21, nullptr, true };
         pctx = ggml_init(pp);
         x[0]         = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max);
         x[1]         = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max);
@@ -1606,6 +1852,7 @@ struct streamer_t {
         val          = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) n_chunks * n_max);
         lg0          = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, head_row0.back() + head.back()->ne[1]);
         if (n_full > 0) lgall = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (head_row0.back() + head.back()->ne[1]) * n_full);
+        if (!feat_layers.empty()) feat = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, (int64_t) hp.n_embd * n_max * feat_layers.size());
         pbuf = ggml_backend_alloc_ctx_tensors_from_buft(pctx, buft);
         if (!pbuf) DIE("cannot allocate the streamer's buffers");
         galloc = ggml_gallocr_new(buft);
@@ -1621,6 +1868,7 @@ struct streamer_t {
     // weight each layer tensor maps to, from all / static_res / tail_on. Call with both streams idle
     void relayout() {
         const int L = net.hp.n_layer, U = (int) all.size(), K = (int) slots.size();
+        prefetched = 0;   // the slots may now be assigned to other units: the next forward copies again
         units.assign(U, {});
         copied.clear();
         slot_of.assign(U, -1);
@@ -1778,6 +2026,11 @@ struct streamer_t {
         return tail_lo;
     }
 
+    // the last forward's input to feat_layers[f] at token i (its row in the batch), n_embd floats
+    void get_feat(float * dst, int f, int i) const {
+        ggml_backend_tensor_get(feat, dst, ((size_t) f * n_max + i) * net.hp.n_embd * sizeof(float), net.hp.n_embd * sizeof(float));
+    }
+
     // the last forward's hidden states (after output_norm) of its output rows
     void get_h(std::vector<float> & h, int nr) const {
         h.resize((size_t) nr * net.hp.n_embd);
@@ -1788,6 +2041,17 @@ struct streamer_t {
         const int u = copied[k];
         for (const piece_t & p : units[u]) ggml_backend_tensor_set_async(copy, p.dev, p.host, 0, p.bytes);
         ggml_backend_event_record(ev_copied[slot_of[u]], copy);
+    }
+
+    // fill the slots with the first streamed units now, while the copy stream would otherwise idle (the
+    // drafter's turn), so the next forward finds them there. Called from g_after_launch's helper thread while the
+    // drafter computes; the streamer's own streams are idle: forward() ends with a synchronize and leaves no copy
+    // pending (it issues at most C copies, the last ones consumed), and the thread is joined before the verify
+    void prefetch() {
+        if (prefetched > 0) return;
+        const int K = (int) slots.size(), C = (int) copied.size();
+        for (int k = 0; k < std::min(K, C); ++k) issue_copy(k);
+        prefetched = std::min(K, C);
     }
 
     inputs_t views(ggml_context * c, const shape_t & sh) const {
@@ -1835,7 +2099,8 @@ struct streamer_t {
         }
 
         const int U = (int) units.size(), K = (int) slots.size(), C = (int) copied.size();
-        for (int k = 0; k < std::min(K, C); ++k) issue_copy(k);
+        for (int k = prefetched; k < std::min(K, C); ++k) issue_copy(k);
+        prefetched = 0;
         int k_next = 0;  // copied units computed so far
         for (int u = 0; u < U; ++u) {
             const int s = slot_of[u];
@@ -1844,6 +2109,11 @@ struct streamer_t {
             inputs_t in = views(c, sh);
             if (u < hp.n_layer) {
                 ggml_tensor * xi = ggml_view_2d(c, x[u % 2], hp.n_embd, n, hp.n_embd * sizeof(float), 0);
+                for (size_t f = 0; f < feat_layers.size(); ++f) {
+                    if (feat_layers[f] != u) continue;
+                    ggml_build_forward_expand(gf, ggml_cpy(c, xi, ggml_view_2d(c, feat, hp.n_embd, n, hp.n_embd * sizeof(float),
+                                                                               f * n_max * hp.n_embd * sizeof(float))));
+                }
                 ggml_tensor * xo = build_layer(c, gf, net, mem, u, xi, in, sh, &staged);
                 if (u == hp.n_layer - 1) {
                     xo = ggml_get_rows(c, rms(c, xo, M.output_norm, hp.eps), in.rows);
@@ -1918,6 +2188,7 @@ struct streamer_t {
             if (want_gap) {
                 logits0.resize(ggml_nelements(lg0));
                 ggml_backend_tensor_get(lg0, logits0.data(), 0, logits0.size() * sizeof(float));
+                unpermute(logits0);
                 gap = 0;
             }
             std::vector<int32_t> out(nr);
@@ -1927,11 +2198,15 @@ struct streamer_t {
                 for (int j = 0; j < n_chunks; ++j) {
                     for (int k = 0; k < K; ++k) {
                         const size_t i = ((size_t) j * n_max + r) * K + k;
-                        cc.push_back({cv[i], ci[i] + (int32_t) head_row0[j]});
+                        cc.push_back({cv[i], tok_of_row(ci[i] + head_row0[j])});
                     }
                 }
                 keep_set(cc, K, g_noise.top_p, g_noise.T);
                 out[r] = sample_kept(cc, b.pos[b.rows[r]] + 1);
+                if (g_kept_on) {
+                    if (r == 0) kept_rows.assign(nr, {});
+                    for (const auto & [l, t] : cc) kept_rows[r].push_back({l, t, g_noise.at(b.pos[b.rows[r]] + 1, t)});
+                }
             }
             tm.compute += now_s() - t0;
             tm.calls++;
@@ -1944,6 +2219,7 @@ struct streamer_t {
         if (want_gap) {
             logits0.resize(ggml_nelements(lg0));
             ggml_backend_tensor_get(lg0, logits0.data(), 0, logits0.size() * sizeof(float));
+            unpermute(logits0);
             std::vector<float> l = logits0;
             std::partial_sort(l.begin(), l.begin() + 2, l.end(), std::greater<float>());
             gap = l[0] - l[1];
@@ -1952,7 +2228,7 @@ struct streamer_t {
         for (int r = 0; r < nr; ++r) {
             int best = 0;
             for (int j = 1; j < n_chunks; ++j) if (v[(size_t) j * n_max + r] > v[(size_t) best * n_max + r]) best = j;
-            out[r] = a[(size_t) best * n_max + r] + (int32_t) head_row0[best];
+            out[r] = tok_of_row(a[(size_t) best * n_max + r] + head_row0[best]);
         }
         tm.compute += now_s() - t0;
         tm.calls++;
@@ -2066,6 +2342,7 @@ struct target_t {
     graph_cache_t arena;
     // --accept-ratio: the last verify's full logits, and each tree node's row in them
     std::vector<float> full;
+    std::vector<std::vector<kept_t>> kept_node;   // SPX_RELAX_DUMP: each verified node's kept set
     std::vector<int>   full_row;
 
     std::vector<int32_t> run(const batch_t & b) {
@@ -2108,10 +2385,15 @@ struct target_t {
     // token after every node, in the given order
     // h (--mtp, streamed only): per token in the given order, its hidden state (the chain's
     // root and the tree; earlier chain tokens are left zero)
+    // row_of (if set): per token in the given order, its row in the forward's batch
     std::vector<int32_t> verify(const std::vector<int32_t> & tokens, const std::vector<int> & parents, int prefix_len, int chain_len,
-                                std::vector<float> * h = nullptr) {
+                                std::vector<float> * h = nullptr, std::vector<int> * row_of = nullptr) {
         std::vector<int> order, par;
         dfs_order(parents, order, par);
+        if (row_of) {
+            row_of->assign(tokens.size(), -1);
+            for (size_t k = 0; k < order.size(); ++k) (*row_of)[order[k]] = (int) k;
+        }
         for (int i = 0; i < chain_len; ++i) GGML_ASSERT(order[i] == i);  // the chain stays first
         std::vector<int32_t> tok(order.size());
         for (size_t k = 0; k < order.size(); ++k) tok[k] = tokens[order[k]];
@@ -2120,10 +2402,13 @@ struct target_t {
         std::vector<int32_t> am = run(b);
         std::vector<int32_t> greedy(tokens.size(), -1);
         for (int k = chain_len - 1; k < (int) tok.size(); ++k) greedy[order[k]] = am[k - (chain_len - 1)];
+        if (g_kept_on && streamer && !streamer->kept_rows.empty()) {
+            kept_node.assign(tokens.size(), {});
+            for (int k = chain_len - 1; k < (int) tok.size(); ++k) kept_node[order[k]] = std::move(streamer->kept_rows[k - (chain_len - 1)]);
+            streamer->kept_rows.clear();
+        }
         if (streamer && streamer->lgall) {
-            const size_t V = ggml_nelements(streamer->lg0), nr = tok.size() - (chain_len - 1);
-            full.resize(nr * V);
-            ggml_backend_tensor_get(streamer->lgall, full.data(), 0, full.size() * sizeof(float));
+            streamer->get_full(full, tok.size() - (chain_len - 1));
             full_row.assign(tokens.size(), -1);
             for (int k = chain_len - 1; k < (int) tok.size(); ++k) full_row[order[k]] = k - (chain_len - 1);
         }
@@ -2165,6 +2450,7 @@ struct dnode_t {
     std::vector<float>   dist_lp;
     std::vector<float>   dist_h;
     bool no_slot = false;           // expanded with no pool slot left, so its children were never candidates
+    std::vector<kept_t> dkept;      // SPX_RELAX_DUMP: once expanded, the draft's kept set
 };
 
 struct cand_t {
@@ -2278,6 +2564,7 @@ struct drafter_t {
         const int top_j = (int) (std::max_element(lp, lp + topk) - lp);
         nodes[node].top1 = ids[top_j];
         nodes[node].top1_lp = lp[top_j];
+        if (g_relax && row < (int) r.dkept.size()) nodes[node].dkept = r.dkept[row];
         if (g_dist) {
             nodes[node].dist_ids.assign(ids, ids + topk);
             nodes[node].dist_lp.assign(r.raw_lp.begin() + (size_t) row * topk, r.raw_lp.begin() + (size_t) (row + 1) * topk);
@@ -2640,15 +2927,20 @@ struct drafter_t {
             }
             items.push_back(it);
         }
+        b.n_dummy = n - r;
+        g_n_dummy += b.n_dummy;
+        g_n_level++;
         for (; r < n; ++r) {
             b.tok.push_back(0);
             b.pos.push_back(0);
             b.visible[r] = {kv_len + r};
             b.src_slots.push_back(scratch_in);
-            b.tree[4 * r + 0] = scratch_in;
+            // GatedDeltaNet: no state read or written (it continues the row before's for one token, outputs
+            // unused): 2 x 0.84 MB per padding row and layer. The conv rows still go through the scratch slots
+            b.tree[4 * r + 0] = g_dummy_state || r == 0 ? scratch_in : -1;   // (row 0 has no row before)
             const int32_t w[4] = {3 * r, 3 * r + 1, 3 * r + 2, R + r};
             b.conv_idx.insert(b.conv_idx.end(), w, w + 4);
-            b.tree[4 * r + 3] = scratch_out;
+            b.tree[4 * r + 3] = g_dummy_state ? scratch_out : -1;
             b.out_slots.push_back(scratch_out);
             b.out_conv_idx.insert(b.out_conv_idx.end(), w + 1, w + 4);
             b.rows.push_back(r);
@@ -2848,6 +3140,65 @@ static void relaxed_path(const std::vector<int32_t> & tokens, const std::vector<
     bonus = greedy[cur];
 }
 
+// --relax-gain / --relax-const (lossy, research/2026-12-09-lossy-acceptance.md): the walk takes, at every node,
+// argmax over the target's kept set of l + T g + alpha b, b = 0 for tokens that are not children and, for a child,
+// 1 (const) or 1 + the tokens the walk accepts below it (gain). alpha = 0 is the exact sample. That is a Gumbel-max draw
+// from q ∝ p exp(alpha b / T): q of each emitted token's node is returned in qs (root first, then the path), the tilt
+// over the tree as verified
+static void relax_walk(const std::vector<int32_t> & tokens, const std::vector<int> & parents, int root,
+                       const std::vector<std::vector<kept_t>> & kept, bool gain, double alpha, float T,
+                       std::vector<int> & path, int32_t & bonus, std::vector<std::vector<std::array<float, 3>>> * qs) {
+    const int n = (int) tokens.size();
+    std::vector<std::unordered_map<int32_t, int>> kids(n);
+    for (int i = root + 1; i < n; ++i) kids[parents[i]][tokens[i]] = i;
+    std::vector<double> V(n, 0.0);
+    std::vector<int> next(n, -1);
+    std::vector<int32_t> pick(n, -1);
+    auto bval = [&](int i, int32_t t) -> double {
+        auto it = kids[i].find(t);
+        if (it == kids[i].end()) return 0.0;
+        return gain ? 1.0 + V[it->second] : 1.0;
+    };
+    for (int i = n - 1; i >= root; --i) {   // parents come before their children
+        const auto & k = kept[i];
+        GGML_ASSERT(!k.empty());
+        double bs = -INFINITY;
+        for (const kept_t & x : k) {
+            const double s = (double) x.l + x.g + alpha * bval(i, x.t);
+            if (s > bs) { bs = s; pick[i] = x.t; }
+        }
+        auto it = kids[i].find(pick[i]);
+        next[i] = it == kids[i].end() ? -1 : it->second;
+        V[i] = next[i] >= 0 ? 1.0 + V[next[i]] : 0.0;
+    }
+    path.clear();
+    int cur = root;
+    auto emit_q = [&](int i) {
+        if (!qs) return;
+        const auto & k = kept[i];
+        double m = -INFINITY, mp = -INFINITY;
+        std::vector<double> z(k.size()), zp(k.size());
+        for (size_t j = 0; j < k.size(); ++j) {
+            z[j]  = ((double) k[j].l + alpha * bval(i, k[j].t)) / T;
+            zp[j] = (double) k[j].l / T;
+            m = std::max(m, z[j]);
+            mp = std::max(mp, zp[j]);
+        }
+        double sum = 0, sp = 0;
+        for (size_t j = 0; j < k.size(); ++j) { z[j] = exp(z[j] - m); sum += z[j]; zp[j] = exp(zp[j] - mp); sp += zp[j]; }
+        std::vector<std::array<float, 3>> q;   // token, q (the walk's distribution), p (the exact sample's)
+        for (size_t j = 0; j < k.size(); ++j) q.push_back({(float) k[j].t, (float) (z[j] / sum), (float) (zp[j] / sp)});
+        qs->push_back(std::move(q));
+    };
+    while (true) {
+        emit_q(cur);
+        if (next[cur] < 0) break;
+        cur = next[cur];
+        path.push_back(cur);
+    }
+    bonus = pick[cur];
+}
+
 // --tree-survey: is the draft's probability calibrated against the target, and why do trees end?
 struct survey_t {
     static constexpr int B = 10;
@@ -2908,17 +3259,24 @@ struct args_t {
     float adapt_temp = -1.0f, adapt_tps = 0.0f;
     int adapt_window = 8;
     bool tree_survey = false;
+    bool ddtree = false;            // set by dflash.h's ddtree_prepare: engine_t::dd_tree drafts, not drafter_t
     std::string dist_dump;
     double accept_ratio = 0.0;     // > 0: measure near-tie misses; < 1: also accept them (not greedy decoding)
+    double relax_alpha = 0.0;      // --relax-gain / --relax-const ALPHA: lossy walk (relax_walk); sampled decoding with --top-k
+    bool   relax_gain = true;
+    std::string q_dump;            // --q-dump FILE: per prompt, each output token's sampling distribution (JSONL)
     int n_gen = 128, budget = 128, depth = 17, width = 8, pool = 16, topk = 16, n_ctx = 4096, chunk = 512, slots = 2;
     int resident = 0;              // --stream: target layers kept in VRAM (-1: as many as fit)
     int resident_margin = 192;     // MiB --resident auto leaves for compute buffers and CUDA graphs
     bool elastic = false;          // --elastic: streamed target layers kept in the cache cells the sequence has not reached
+    bool no_prefetch = false;      // --no-prefetch: the target's first streamed layers are not copied during drafting
+    bool draft_vocab_copy = false; // --draft-vocab-copy: the cut head is a copy (else, under --residual-head, a view)
     int  elastic_margin = 1024;    // --elastic-margin: cells of growth allowed before the layout is redone
     bool resident_head = false;    // --stream: target lm_head kept in VRAM
     std::string draft_skip;         // comma-separated decoder layers the draft passes through
     bool residual = false;          // -m holds the streamed matrices as residuals over -md
     bool residual_head = false;     // and its lm_head too (llama-residual --head)
+    std::string residual_shared;    // --residual-shared REGEX: these target matrices are the draft's, not residuals
     bool check_serial = false;      // compare with this engine's own token-by-token greedy decoding
     std::string kl_base;            // llama-perplexity --kl-divergence-base file: score the target against it
     int kl_chunks = 0;              // 0: all of the file's chunks
@@ -2928,6 +3286,7 @@ struct args_t {
     bool kl_mode() const { return !kl_base.empty() || !kl_text.empty(); }
     std::string bench;              // JSONL of {"name", "prompt", "chat"}: generate each, print totals
     bool mtp = false;               // the draft's MTP block guesses grandchildren (drafter_t::mtp)
+    std::string mtp_from;           // --mtp-from FILE: the draft's MTP block (layer n_layer) read from FILE, for a draft without one
     int mtp_k = 1;                  // MTP rows per expanded node (its most likely children)
     int mtp_len = 1;                // guesses chained per popped node (drafter_t::mtp_len)
     int rows = 0;                   // rows per level forward (0: width x (1 + mtp_len))
@@ -2982,6 +3341,8 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--resident")     { const std::string v = next(); a.resident = v == "auto" ? -1 : std::stoi(v); }
         else if (s == "--resident-margin") a.resident_margin = std::stoi(next());
         else if (s == "--elastic")      a.elastic = true;
+        else if (s == "--no-prefetch")  a.no_prefetch = true;
+        else if (s == "--draft-vocab-copy") a.draft_vocab_copy = true;
         else if (s == "--no-graph-cache") g_graph_cache = false;
         else if (s == "--elastic-margin") a.elastic_margin = std::stoi(next());
         else if (s == "--resident-head") a.resident_head = true;
@@ -2999,6 +3360,9 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--adapt-tps")    a.adapt_tps = std::stof(next());
         else if (s == "--adapt-window") a.adapt_window = std::stoi(next());
         else if (s == "--accept-ratio") a.accept_ratio = std::stod(next());
+        else if (s == "--relax-gain")   { a.relax_alpha = std::stod(next()); a.relax_gain = true; }
+        else if (s == "--relax-const")  { a.relax_alpha = std::stod(next()); a.relax_gain = false; }
+        else if (s == "--q-dump")       a.q_dump = next();
         else if (s == "--tree-survey")  a.tree_survey = true;
         else if (s == "--dist-dump")    a.dist_dump = next();
         else if (s == "--draft-temp")   a.draft_temp = std::stof(next());
@@ -3008,6 +3372,7 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--stream")       a.stream = true;
         else if (s == "--residual")     a.residual = true;
         else if (s == "--residual-head") a.residual_head = true;
+        else if (s == "--residual-shared") a.residual_shared = next();
         else if (s == "--check-serial") a.check_serial = true;
         else if (s == "--kl-base")      a.kl_base = next();
         else if (s == "--kl-chunks")    a.kl_chunks = std::stoi(next());
@@ -3017,6 +3382,7 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--kl-rows")      a.kl_rows = std::stoi(next());
         else if (s == "--bench")        a.bench = next();
         else if (s == "--mtp")          a.mtp = true;
+        else if (s == "--mtp-from")     a.mtp_from = next();
         else if (s == "--mtp-k")        a.mtp_k = std::stoi(next());
         else if (s == "--mtp-len")      a.mtp_len = std::stoi(next());
         else if (s == "--rows")         a.rows = std::stoi(next());
@@ -3090,6 +3456,7 @@ static gen_params default_gen_params(const args_t & a) {
 // one generation's output and counters
 struct gen_t {
     std::vector<int32_t> out;
+    std::vector<std::vector<std::array<float, 3>>> qs;   // --q-dump: per output token, (token, q, p) over its kept set
     double t_prefill = 0, t_gen = 0, t_draft = 0, t_target = 0, spec_len = 0;
     int steps = 0;
     long accepted = 0, n_expanded = 0, n_agree = 0, n_spec_hit = 0, n_path_hit = 0, n_leaf = 0;
@@ -3111,12 +3478,17 @@ struct engine_t {
     args_t args;
     ggml_backend_dev_t gpu_dev = nullptr;
     ggml_backend_t gpu = nullptr, cpu = nullptr;
+    // the draft's own CPU backend, one thread: its CPU splits are embedding lookups of a few rows, three per level
+    // forward, and a multi-threaded CPU backend starts its threads on every graph compute (~90 us each)
+    ggml_backend_t cpu1 = nullptr;
     size_t free_at_start = 0, total_vram = 0;
     net_t target, draft;
     bool self_draft = true;
     net_t * dnet = nullptr;
     lora_t lora;
     noise_tab_t noise_t_tab, noise_d_tab;
+    // --draft-vocab as a view (net_t::view_head): each head row's token, both heads; empty: row = token
+    std::vector<int32_t> head_perm, head_row_of;
     memory_t mem;
     const llama_vocab * vocab = nullptr;
     std::unique_ptr<target_t>   tgt;
@@ -3124,6 +3496,17 @@ struct engine_t {
     std::unique_ptr<drafter_t>  drf;
     int E = 0;
     gen_params defaults;
+    // --dflash (specexec-hybrid.cpp): target layers whose inputs the streamer keeps (set before load), and the
+    // hook that gets them: batch rows of the last target forward, holding consecutive positions from pos
+    std::vector<int> feat_layers;
+    std::function<void(const std::vector<int> & rows, int pos)> on_feat;
+    // DDTree mode (args.ddtree): a tree below the root at pos (parents index its own tokens, -1 the root,
+    // parents first) in place of the drafter's; on_start sees where each generation resumes (0: a fresh
+    // cache), so the DFlash2 draft drops the features it holds past there; extra_vram (set before load) is
+    // what the DFlash2 draft will allocate after load, kept out of --resident auto's budget
+    std::function<void(int pos, int32_t anchor, std::vector<int32_t> & tok, std::vector<int> & par)> dd_tree;
+    std::function<void(int start)> on_start;
+    size_t extra_vram = 0;
     // research counters, accumulated over generations (--accept-ratio, --tree-survey)
     near_t near;
     survey_t sv;
@@ -3173,17 +3556,19 @@ struct engine_t {
 
         gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
         gpu = ggml_backend_dev_init(gpu_dev, nullptr);
+        if (!getenv("SPX_SYNC_UPLOADS")) g_gpu_async = gpu;
         cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
 
         // free VRAM before anything is loaded: once the models are, cudaMemGetInfo under WSL can
         // report 0 free with gigabytes unused, so --resident auto counts our own allocations instead
         ggml_backend_dev_memory(gpu_dev, &free_at_start, &total_vram);
 
-        auto make_net = [&](const std::string & path, bool stream, bool head_host, bool head_resident = false, bool load_mtp = false) {
+        auto make_net = [&](const std::string & path, bool stream, bool head_host, bool head_resident = false, bool load_mtp = false,
+                            ggml_backend_t host = nullptr) {
             net_t net;
             net.lm = load_model(path, stream, head_host, head_resident, load_mtp);
             net.hp = read_hparams(*net.lm);
-            ggml_backend_t backends[2] = { gpu, cpu };
+            ggml_backend_t backends[2] = { gpu, host ? host : cpu };
             net.sched = ggml_backend_sched_new(backends, nullptr, 2, GRAPH_MAX, false, true);
             return net;
         };
@@ -3192,8 +3577,17 @@ struct engine_t {
         target = make_net(args.target, args.stream, false, args.resident_head);
         self_draft = args.draft.empty();
         if (!self_draft) {
-            draft = make_net(args.draft, false, args.draft_head_host, false, args.mtp);
+            if (!args.draft_head_host && !getenv("SPX_DRAFT_CPU_MT")) {
+                cpu1 = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+                ggml_backend_cpu_set_n_threads(cpu1, 1);
+            }
+            draft = make_net(args.draft, false, args.draft_head_host, false, args.mtp, cpu1);
+            if (!getenv("SPX_NO_ZC_EMBD")) zero_copy_embd(draft);
             if (!same_arch(target.hp, draft.hp)) DIE("draft and target architectures differ");
+        }
+        if (!args.mtp_from.empty()) {
+            if (self_draft || !args.mtp) DIE("--mtp-from needs -md and --mtp");
+            attach_mtp(draft, args.mtp_from, ggml_backend_dev_buffer_type(gpu_dev));
         }
         if (args.mtp) {
             if (self_draft || !args.stream) DIE("--mtp needs -md and --stream");
@@ -3230,6 +3624,18 @@ struct engine_t {
                 if (it == by_name.end() || !ggml_are_same_shape(it->second, t)) DIE("--residual: %s has no draft counterpart", name.c_str());
                 target.base_w[t] = it->second;
             }
+            if (!args.residual_shared.empty()) {
+                const std::regex sh(args.residual_shared);
+                size_t bytes = 0;
+                for (const auto & [t, bt] : target.base_w) {
+                    if (!std::regex_search(ggml_get_name(t), sh)) continue;
+                    target.shared_w.insert(t);
+                    bytes += ggml_nbytes(t);
+                }
+                if (target.shared_w.empty()) DIE("--residual-shared: no target matrix matches %s", args.residual_shared.c_str());
+                fprintf(stderr, "residual: %zu matrices shared with the draft (%.0f MiB not streamed)\n",
+                        target.shared_w.size(), bytes / 1048576.0);
+            }
             target.base = &draft;
             if (args.residual_head) {
                 if (!ggml_are_same_shape(target.m().output, draft.m().output) || !draft.m().output->buffer ||
@@ -3241,9 +3647,13 @@ struct engine_t {
             fprintf(stderr, "residual: %zu target matrices add the draft's\n", target.base_w.size());
         }
         if (args.residual_head && !args.residual) DIE("--residual-head needs --residual");
+        if (!args.residual_shared.empty() && !args.residual) DIE("--residual-shared needs --residual");
         // only the draft: a streamed target multiplies staged copies, which are never adjacent, and a
         // resident one keeps the per-linear products of stock llama.cpp it is checked against
-        if (!args.no_fuse) {
+        if (args.ddtree && (!self_draft || args.mtp || !args.lora.empty() || !args.draft_vocab.empty() || args.residual)) {
+            DIE("DDTree mode drafts with DFlash2 alone: no -md, --mtp, --lora, --draft-vocab or --residual");
+        }
+        if (!args.no_fuse && !args.ddtree) {
             dnet->init_fused();
             fprintf(stderr, "draft: %zu weight runs fused\n", dnet->fused.size());
         }
@@ -3275,15 +3685,34 @@ struct engine_t {
             for (int t = 0; t < llama_vocab_n_tokens(dv); ++t) {
                 if (llama_vocab_is_eog(dv, t) && seen.insert(t).second) ids.push_back(t);
             }
-            dnet->cut_head(ids, ggml_backend_dev_buffer_type(gpu_dev));
-            fprintf(stderr, "draft vocab: lm_head cut to %zu of %lld rows (%.0f MiB)\n", ids.size(),
-                    (long long) dnet->m().output->ne[1], ggml_nbytes(dnet->head) / 1048576.0);
+            // under --residual-head the target's head is the draft's plus a residual in host memory, which can be
+            // stored in the same row order: the cut is then a view of the draft's head (--draft-vocab-copy: a copy)
+            const bool view = args.residual && args.residual_head && !args.draft_vocab_copy && !self_draft &&
+                              ggml_backend_buffer_is_host(target.m().output->buffer) &&
+                              ggml_are_same_shape(target.m().output, draft.m().output);
+            if (view) {
+                head_perm = dnet->view_head(ids, ggml_backend_dev_buffer_type(gpu_dev));
+                ggml_tensor * T = target.m().output;   // pinned host memory: reorder its rows the same way
+                const size_t rb = T->nb[1];
+                std::vector<uint8_t> old((const uint8_t *) T->data, (const uint8_t *) T->data + ggml_nbytes(T));
+                for (size_t i = 0; i < head_perm.size(); ++i) memcpy((uint8_t *) T->data + i * rb, old.data() + (size_t) head_perm[i] * rb, rb);
+            } else {
+                dnet->cut_head(ids, ggml_backend_dev_buffer_type(gpu_dev));
+            }
+            fprintf(stderr, "draft vocab: lm_head cut to %zu of %lld rows (%.0f MiB, %s)\n", ids.size(),
+                    (long long) dnet->m().output->ne[1], ggml_nbytes(dnet->head) / 1048576.0,
+                    view ? "a view of the draft's head; both heads' rows reordered" : "a copy");
         }
 
         // noise tables for sampled requests: candidate mode (--top-k) needs only the draft's, for its
         // MTP guesses; full-vocabulary mode (--temp with --top-k 0) both. --sampling sets up the
         // candidate mode, which every sampled request then uses unless the startup --temp chose the other
-        if (sampling()) {
+        if (sampling() && args.ddtree) {
+            // the target samples its candidate set (streamer_t::cand_max) with g_noise; nothing else is needed
+            if (args.temp > 0 && args.top_k <= 0) DIE("DDTree mode samples in candidate mode: --temp needs --top-k");
+            fprintf(stderr, "sampling: T %.3f, seed %llu, top-k %d top-p %.3f, up to top-k %d\n", args.temp, (unsigned long long) args.seed,
+                    args.top_k, args.top_p, std::max(args.top_k, args.sampling ? args.max_top_k : 0));
+        } else if (sampling()) {
             if (self_draft) DIE("--temp and --sampling need -md");
             const int V = (int) target.m().output->ne[1];
             if (draft.m().output->ne[1] != V) DIE("--temp: draft and target vocabularies differ");
@@ -3302,7 +3731,7 @@ struct engine_t {
                         std::max(args.top_k, args.sampling ? args.max_top_k : 0),
                         noise_d_tab.tab ? ggml_nbytes(noise_d_tab.tab) / 1048576.0 : 0.0);
             } else {
-                noise_t_tab.init(V, {}, ggml_backend_dev_buffer_type(gpu_dev));
+                noise_t_tab.init(V, head_perm, ggml_backend_dev_buffer_type(gpu_dev));
                 noise_d_tab.init((int) dnet->out()->ne[1], dnet->head ? dnet->head_tok : std::vector<int32_t>(), ggml_backend_dev_buffer_type(gpu_dev));
                 fprintf(stderr, "sampling: T %.3f, seed %llu, noise tables %.0f MiB\n", args.temp, (unsigned long long) args.seed,
                         (ggml_nbytes(noise_t_tab.tab) + ggml_nbytes(noise_d_tab.tab)) / 1048576.0);
@@ -3343,6 +3772,7 @@ struct engine_t {
         tgt.reset(new target_t{target, mem, nullptr, {}, {}});
         if (args.stream) {
             streamer.reset(new streamer_t{target, mem});
+            streamer->perm = head_perm;
             size_t budget = 0;
             if (args.resident < 0) {
                 // free at start less what we have put in VRAM since, less a margin for the compute
@@ -3357,6 +3787,7 @@ struct engine_t {
                 };
                 size_t used = on_gpu(target) + (self_draft ? 0 : on_gpu(draft)) + ggml_backend_buffer_get_size(mem.buf);
                 if (lora.buf) used += ggml_backend_buffer_get_size(lora.buf);
+                used += extra_vram;
                 const size_t margin = (size_t) args.resident_margin << 20;
                 budget = free_at_start > used + margin ? free_at_start - used - margin : 0;
                 fprintf(stderr, "resident auto: %.0f MiB free at start, %.0f used by models, LoRA and cache, %.0f margin: "
@@ -3367,11 +3798,19 @@ struct engine_t {
             else if (!args.kl_text.empty()) streamer->n_full = args.kl_rows;
             else if (args.accept_ratio > 0 || !args.dist_dump.empty()) streamer->n_full = std::max(args.chunk, args.tree_rows() + args.depth + 2);  // prefill rows too
             if (args.residual_head) streamer->head_base = draft.m().output;
+            streamer->feat_layers = feat_layers;
             if (sampling() && (args.top_k > 0 || args.temp == 0)) streamer->cand_max = std::max(args.top_k, args.sampling ? args.max_top_k : 0);
             streamer->init(gpu_dev, args.slots, std::max({args.chunk, args.tree_rows() + args.depth + 2, args.kl_base.empty() ? 0 : args.n_ctx, args.kl_rows}), args.resident, budget);  // --kl-base forwards a whole chunk
             tgt->streamer = streamer.get();
         }
         if (args.accept_ratio > 0 && !streamer) DIE("--accept-ratio needs --stream");
+        g_kept_on = args.relax_alpha > 0 || !args.q_dump.empty() || getenv("SPX_RELAX_DUMP");
+        if (g_kept_on && !streamer) DIE("--relax-gain, --relax-const and --q-dump need --stream");
+        if (const char * rd = getenv("SPX_RELAX_DUMP")) {
+            if (!streamer) DIE("SPX_RELAX_DUMP needs --stream (records only sampled decoding with --top-k)");
+            g_relax = fopen(rd, "w");
+            if (!g_relax) DIE("cannot write %s", rd);
+        }
         if (!args.dist_dump.empty()) {
             if (!streamer) DIE("--dist-dump needs --stream");
             g_dist = fopen(args.dist_dump.c_str(), "w");
@@ -3386,6 +3825,10 @@ struct engine_t {
             return;
         }
         drf.reset(new drafter_t{*dnet, mem, args.budget, args.depth, args.width, args.topk, {}, {}, {}, {}});
+        if (!self_draft && !getenv("SPX_SHARED_LEVEL_SCHED")) {
+            ggml_backend_t bk[2] = { gpu, cpu1 ? cpu1 : cpu };
+            drf->arena_level.sched = ggml_backend_sched_new(bk, nullptr, 2, GRAPH_MAX, false, true);
+        }
         for (int t = 0; t < llama_vocab_n_tokens(vocab); ++t) if (llama_vocab_is_eog(vocab, t)) drf->eos.insert(t);
         drf->min_gain = args.min_gain;
         drf->extra = args.extra;
@@ -3411,7 +3854,7 @@ struct engine_t {
         // the startup sampling settings are live during the warmup, as they were before requests
         // could change them: the warmup's graphs are the ones the default requests run
         set_sampling(defaults);
-        {
+        if (!args.ddtree) {
             // warm the draft's CUDA graphs: ggml captures a graph only after two identical calls in a
             // row, so each padded chain length would otherwise launch ~2000 kernels singly twice per
             // generation. Chains at position 0 with no levels (min_gain infinite); what they write
@@ -3458,9 +3901,14 @@ struct engine_t {
         const ggml_tensor * W = res ? target.m().output : draft.m().output;
         const auto * tr = ggml_get_type_traits(W->type);
         if (!tr->to_float) DIE("--dist-dump: cannot dequantize the head's type");
+        if (!head_perm.empty() && head_row_of.empty()) {
+            head_row_of.resize(head_perm.size());
+            for (size_t i = 0; i < head_perm.size(); ++i) head_row_of[head_perm[i]] = (int32_t) i;
+        }
+        const size_t row = head_perm.empty() ? (size_t) t : (size_t) head_row_of[t];   // both heads' rows are permuted
         std::vector<uint8_t> raw(W->nb[1]);
-        if (res) memcpy(raw.data(), (const char *) W->data + (size_t) t * W->nb[1], W->nb[1]);
-        else ggml_backend_tensor_get(W, raw.data(), (size_t) t * W->nb[1], W->nb[1]);
+        if (res) memcpy(raw.data(), (const char *) W->data + row * W->nb[1], W->nb[1]);
+        else ggml_backend_tensor_get(W, raw.data(), row * W->nb[1], W->nb[1]);
         std::vector<float> y(W->ne[0]);
         tr->to_float(raw.data(), y.data(), W->ne[0]);
         return cache[t] = std::move(y);
@@ -3557,6 +4005,7 @@ struct engine_t {
         // --prefix-cache: resume from the latest checkpoint the prompt extends, else start fresh
         const int start = args.prefix_cache > 0 ? restore_prefix(prompt) : 0;
         if (start == 0) mem.clear_committed();
+        if (on_start) on_start(start);
         g.n_reused = start;
         drf->n_early_stops = 0;
         drf->n_orphan_pops = 0;
@@ -3572,7 +4021,14 @@ struct engine_t {
         // checkpoints inside the prefill: every ckpt_every, and the last chunk boundary before the end,
         // the furthest point a cold run passes through too (so resuming there is exact)
         const int last_boundary = (N - 1) / args.chunk * args.chunk;
+        int chunk_lo = start;
         auto on_chunk = [&](int end) {
+            if (on_feat) {
+                std::vector<int> rows(end - chunk_lo);
+                std::iota(rows.begin(), rows.end(), 0);
+                on_feat(rows, chunk_lo);
+            }
+            chunk_lo = end;
             if (args.prefix_cache <= 0 || end >= N) return;
             if (end % args.ckpt_every == 0 || end == last_boundary) {
                 save_prefix(end, args.mtp ? prompt_h.data() + prompt_h.size() - E : nullptr);
@@ -3597,6 +4053,23 @@ struct engine_t {
         std::deque<std::pair<double, double>> adapt_hist;   // --adapt-temp: (tokens, seconds) of the last steps
         std::vector<int32_t> & out = g.out;
         out = {first};
+        g.qs.clear();
+        if (g_kept_on) {
+            // the first token is the prefill's last row's sample: q = p over that row's kept set
+            std::vector<std::array<float, 3>> q;
+            if (streamer && !streamer->kept_rows.empty() && !streamer->kept_rows.back().empty()) {
+                const auto & k = streamer->kept_rows.back();
+                double m = -INFINITY, sum = 0;
+                for (const kept_t & x : k) m = std::max(m, (double) x.l);
+                for (const kept_t & x : k) sum += exp(((double) x.l - m) / g_noise.T);
+                for (const kept_t & x : k) {
+                    const float pr = (float) (exp(((double) x.l - m) / g_noise.T) / sum);
+                    q.push_back({(float) x.t, pr, pr});
+                }
+            }
+            g.qs.push_back(std::move(q));
+            if (streamer) streamer->kept_rows.clear();
+        }
         if (args.verbose) fprintf(stderr, "%s", piece(vocab, first).c_str());
         if (on_tokens && !on_tokens(out.data(), 1)) g.stopped = true;
         const double t1 = now_s();
@@ -3606,6 +4079,10 @@ struct engine_t {
                 if (GGML_PAD(need, KV_BUCKET) > streamer->tail_lo) elastic_fit(need);
             }
             if (streamer) drf->n_res = streamer->n_tail + (int) std::count(streamer->static_res.begin(), streamer->static_res.end(), true);
+            // the verify's first layers stream while the tree is drafted (--no-prefetch: they wait for the verify)
+            if (streamer && !args.no_prefetch) {
+                g_after_launch = [this] { streamer->prefetch(); };
+            }
             if (prefix_len + (int) chain.size() + std::max(args.tree_rows(), (args.depth - 1) * drf->rows_per_level()) + 2 > mem.n_ctx) {
                 if (args.verbose || !on_tokens) fprintf(stderr, "\ncontext full\n");
                 g.context_full = true;
@@ -3625,22 +4102,69 @@ struct engine_t {
             std::vector<int> tree_par;
             std::vector<int32_t> top1;
             NVTX_PUSH("draft");
-            drf->build(prefix_len, chain, tree_tok, tree_par, top1);
+            if (args.ddtree) {
+                const int root = (int) chain.size() - 1;
+                std::vector<int32_t> dt;
+                std::vector<int> dp;
+                dd_tree(prefix_len + root, chain.back(), dt, dp);
+                tree_tok = chain;
+                for (int i = 0; i <= root; ++i) tree_par.push_back(i - 1);
+                for (size_t k = 0; k < dt.size(); ++k) {
+                    tree_tok.push_back(dt[k]);
+                    tree_par.push_back(dp[k] < 0 ? root : (int) chain.size() + dp[k]);
+                }
+                top1.assign(tree_tok.size(), -1);
+            } else {
+                drf->build(prefix_len, chain, tree_tok, tree_par, top1);
+            }
             NVTX_POP();
             const double b = now_s();
             NVTX_PUSH("verify");
             std::vector<float> vh;
-            std::vector<int32_t> greedy = tgt->verify(tree_tok, tree_par, prefix_len, (int) chain.size(), args.mtp ? &vh : nullptr);
+            std::vector<int> vrow;
+            g_after_launch_join();   // the prefetch is issued before the verify (none if no full draft forward ran: DDTree)
+            std::vector<int32_t> greedy = tgt->verify(tree_tok, tree_par, prefix_len, (int) chain.size(), args.mtp ? &vh : nullptr,
+                                                      on_feat ? &vrow : nullptr);
             NVTX_POP();
             const double c = now_s();
             const size_t chain_len = chain.size();
             std::vector<int> path;
             int32_t bonus;
+            std::vector<std::vector<std::array<float, 3>>> step_q;
             if (args.accept_ratio > 0) {
                 relaxed_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, tgt->full, tgt->full_row,
                              ggml_nelements(streamer->lg0), args.accept_ratio, top1, path, bonus, near);
+            } else if (g_kept_on && g_noise.cand() && !tgt->kept_node.empty()) {
+                relax_walk(tree_tok, tree_par, (int) chain.size() - 1, tgt->kept_node, args.relax_gain, args.relax_alpha,
+                           g_noise.T, path, bonus, &step_q);
+                if (args.relax_alpha == 0) {
+                    // the exact walk: must be accepted_path's
+                    std::vector<int> p2;
+                    int32_t b2;
+                    accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, p2, b2);
+                    GGML_ASSERT(p2 == path && b2 == bonus);
+                }
             } else {
+                if (args.relax_alpha > 0) DIE("--relax-gain / --relax-const need sampled decoding with --top-k");
                 accepted_path(tree_tok, tree_par, greedy, (int) chain.size() - 1, path, bonus);
+            }
+            if (g_relax && !tgt->kept_node.empty()) {
+                // S nodes accepted base_rows cutoff topk draft_temp; per node "parent token sample n (l t g)*", then
+                // "D nll n (l t g)*": the draft node behind this row: its nll and, once expanded, the draft's kept set
+                const int root = (int) chain.size() - 1, nn = (int) tree_tok.size() - root;
+                float theta = -INFINITY;
+                for (int i = root + 1; i < (int) tree_tok.size(); ++i) theta = std::max(theta, drf->out_nll[i]);
+                fprintf(g_relax, "S %d %zu %d %g %d %g\n", nn, path.size(), drf->n_out_base - root, theta, args.topk, g_draft_temp);
+                for (int i = root; i < (int) tree_tok.size(); ++i) {
+                    const auto & kn = tgt->kept_node[i];
+                    fprintf(g_relax, "%d %d %d %zu", i == root ? -1 : tree_par[i] - root, tree_tok[i], greedy[i], kn.size());
+                    for (const auto & k : kn) fprintf(g_relax, " %.5g %d %.5g", k.l, k.t, k.g);
+                    fputc('\n', g_relax);
+                    const dnode_t & dn = drf->nodes[drf->out_id[i]];
+                    fprintf(g_relax, "D %.6g %zu", drf->out_nll[i], dn.dkept.size());
+                    for (const auto & k : dn.dkept) fprintf(g_relax, " %.5g %d %.5g", k.l, k.t, k.g);
+                    fputc('\n', g_relax);
+                }
             }
             if (g_dist) {
                 // the draft's and target's next-token distributions at each position the target
@@ -3741,6 +4265,12 @@ struct engine_t {
                     {"made", made}, {"any_off", any_off}, {"no_slot", sn.no_slot}, {"in_heap", in_heap}, {"best_left", std::isfinite(best_left) ? exp(-(double) best_left) : 0.0}};
                 fprintf(g_dist, "%s\n", st.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());
             }
+            if (on_feat) {
+                // the root and the accepted nodes: what the next step's tokens before its root are
+                std::vector<int> rows = {vrow[chain_len - 1]};
+                for (int i : path) rows.push_back(vrow[i]);
+                on_feat(rows, prefix_len + (int) chain_len - 1);
+            }
             for (size_t i = 0; i < top1.size(); ++i) {
                 if (top1[i] >= 0) { g.n_expanded++; g.n_agree += top1[i] == greedy[i]; }
             }
@@ -3793,6 +4323,11 @@ struct engine_t {
             for (size_t i = 0; i < chain.size(); ++i) {
                 if (drf->eos.count(chain[i])) { chain.resize(i + 1); break; }
             }
+            if (g_kept_on) {
+                step_q.resize(chain.size());
+                for (auto & q : step_q) g.qs.push_back(std::move(q));
+                tgt->kept_node.clear();
+            }
             if (args.mtp) {
                 // the new chain's token i pairs with the hidden state at the position before it: the
                 // old root's for the first, then the accepted path's
@@ -3814,7 +4349,7 @@ struct engine_t {
             g.accepted += (long) path.size();
             g.n_tree_rows += (long) (tree_tok.size() - chain_len);
             g.n_draft_fwd += drf->n_draft_fwd - fwd0;
-            for (int n : path) g.n_extra_acc += n >= drf->n_out_base;
+            if (!args.ddtree) for (int n : path) g.n_extra_acc += n >= drf->n_out_base;
             if (drf->spec_probe) {
                 const std::pair<int, int32_t> reached = {drf->out_id[path.empty() ? (int) chain_len - 1 : path.back()], bonus};
                 const int r = (int) (std::find(drf->spec.begin(), drf->spec.end(), reached) - drf->spec.begin());
@@ -3850,6 +4385,7 @@ struct engine_t {
         }
         g.t_gen = now_s() - t1;
         if ((int) out.size() > p.n_gen) out.resize(p.n_gen);
+        if (g.qs.size() > out.size()) g.qs.resize(out.size());
         return g;
     }
 };

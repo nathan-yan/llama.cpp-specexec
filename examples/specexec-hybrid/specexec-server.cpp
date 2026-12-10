@@ -3,8 +3,12 @@
 // oaicompat_chat_params_parse, common_chat_session); the engine runs in-process on one worker thread
 // that owns the GPU, and requests wait in a FIFO queue. Each engine step (one tree verification)
 // becomes one SSE chunk.
+//
+// --dflash: DDTree mode (dflash.h) instead of specexec, on a target given alone (-m, --stream --resident-head):
+// a DFlash2 draft's DDTree per step (--dd-budget, --dd-temp, --dd-no-noise), with the same API, sampling,
+// streaming, elastic residency and prefix cache.
 
-#include "engine.h"
+#include "dflash.h"
 
 #include "chat.h"
 #include "common.h"
@@ -489,7 +493,9 @@ int main(int argc, char ** argv) {
     sa.http.ui = false;
     args_t defaults;
     defaults.type_k = defaults.type_v = "q8_0";   // served contexts are long: q8_0 holds about twice the tokens of f16
+    ddtree_opts_t dd;
     args_t args = parse(argc, argv, [&](const std::string & s, const std::function<std::string()> & next) {
+        if (ddtree_arg(dd, s, next)) return true;
         if      (s == "--host")                     sa.http.hostnames = {next()};
         else if (s == "--port")                     sa.http.port = std::stoi(next());
         else if (s == "--api-key")                  sa.http.api_keys.push_back(next());
@@ -515,6 +521,7 @@ int main(int argc, char ** argv) {
     if (!http.init(sa.http)) DIE("cannot initialize the HTTP server");
 
     engine_t eng;
+    dflash_t df;
     server_t srv(eng, sa);
 
     auto wrap = [](auto fn) {
@@ -682,7 +689,9 @@ int main(int argc, char ** argv) {
     if (!http.start()) DIE("cannot start the HTTP server");
     for (const auto & a : http.listening_addresses) fprintf(stderr, "listening on %s (loading)\n", a.c_str());
 
+    if (!dd.path.empty()) ddtree_prepare(eng, args, df, dd);
     eng.load(args);
+    if (!dd.path.empty()) ddtree_attach(eng, df, dd);
     if (!eng.drf) DIE("this binary serves generations; --kl-base and other analysis modes are for llama-specexec-hybrid");
 
     {
