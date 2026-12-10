@@ -191,7 +191,7 @@ template <> __device__ __forceinline__ nv_bfloat16 gdn_store<nv_bfloat16>(float 
 // T: the type of states_in/states_out (the pool form reads and writes the same pool, any T;
 // otherwise states_out is the f32 tail of dst)
 template <int S_v, bool KDA, typename T, int cols_per_warp = gdn_cols_per_warp>
-__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, KDA ? 2 : 6)
 gated_delta_net_tree_cuda(const float * q,
                           const float * k,
                           const float * v,
@@ -234,13 +234,38 @@ gated_delta_net_tree_cuda(const float * q,
 
     float s_shard[rows_per_lane];
 
+    // q8_0 pool, S_v 128: the CTA's columns are one contiguous run of q8_0 blocks (136 B per column), loaded and
+    // stored through shared memory with 16-byte accesses instead of each lane's single bytes; same values
+    constexpr bool staged = std::is_same<T, block_q8_0>::value && S_v == 128;
+    constexpr int max_slab = staged ? 16 * S_v / QK8_0 * (int) sizeof(block_q8_0) : 16;   // bytes, up to 16 columns
+    __shared__ int4 slab[max_slab / 16];
+    const int cta_cols  = blockDim.y * cols_per_warp;
+    const int slab_n    = cta_cols * (S_v / QK8_0) * (int) sizeof(block_q8_0) / 16;
+    const int col_local = threadIdx.y * cols_per_warp + col_in_warp;
+    const int tid       = threadIdx.y * blockDim.x + threadIdx.x;
+    const int nthreads  = blockDim.x * blockDim.y;
+    const int64_t cta_col0 = h_idx * S_v * S_v + (int64_t) (blockIdx.z * blockDim.y) * cols_per_warp * S_v;
+
     ggml_cuda_pdl_sync();
 
     for (int t = 0; t < n_tokens; t++) {
         const int4 node = ((const int4 *) tree)[t];
 
         if (node.x >= 0) {
-            if constexpr (std::is_same<T, block_q8_0>::value) {
+            if constexpr (staged) {
+                const int4 * g = (const int4 *) (states_in + (node.x * state_in_stride + cta_col0) / QK8_0);
+                __syncthreads();
+                for (int i = tid; i < slab_n; i += nthreads) {
+                    slab[i] = g[i];
+                }
+                __syncthreads();
+                const block_q8_0 * src = (const block_q8_0 *) slab + col_local * (S_v / QK8_0);
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    const int i = r * lanes_per_col + lane_in_col;
+                    s_shard[r] = __half2float(src[i / QK8_0].d) * src[i / QK8_0].qs[i % QK8_0];
+                }
+            } else if constexpr (std::is_same<T, block_q8_0>::value) {
                 // a column is S_v / QK8_0 whole blocks (head_col and the strides are multiples of S_v)
                 const block_q8_0 * src = states_in + (node.x * state_in_stride + head_col) / QK8_0;
 #pragma unroll
@@ -277,7 +302,7 @@ gated_delta_net_tree_cuda(const float * q,
 
         const float * q_t = q + t * sq2 + iq1 * sq1;
         const float * k_t = k + t * sq2 + iq1 * sq1;
-        const float * v_t = v + t * sv2 + h_idx * sv1;
+        const float v_col = v[t * sv2 + h_idx * sv1 + col];
 
         const int64_t gb_offset = t * sb2 + h_idx * sb1;
         const float beta_val = beta[gb_offset];
@@ -302,7 +327,7 @@ gated_delta_net_tree_cuda(const float * q,
                 kv_shard += s_shard[r] * k_reg[r];
             }
             const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
-            const float delta_col = (v_t[col] - g_val * kv_col) * beta_val;
+            const float delta_col = (v_col - g_val * kv_col) * beta_val;
 
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
@@ -317,7 +342,7 @@ gated_delta_net_tree_cuda(const float * q,
                 kv_shard += expf(g_t[i]) * s_shard[r] * k_reg[r];
             }
             const float kv_col    = warp_reduce_sum<lanes_per_col>(kv_shard);
-            const float delta_col = (v_t[col] - kv_col) * beta_val;
+            const float delta_col = (v_col - kv_col) * beta_val;
 
 #pragma unroll
             for (int r = 0; r < rows_per_lane; r++) {
@@ -346,7 +371,11 @@ gated_delta_net_tree_cuda(const float * q,
                 // every lane of the column; its scale is the max over those, reduced across the column's lanes
                 static_assert(QK8_0 % lanes_per_col == 0 && S_v % QK8_0 == 0, "q8_0 pool needs whole blocks per column");
                 constexpr int rpb = QK8_0 / lanes_per_col;
-                block_q8_0 * o = states_out + (node.w * out_stride + head_col) / QK8_0;
+                if constexpr (staged) {
+                    __syncthreads();
+                }
+                block_q8_0 * o = staged ? (block_q8_0 *) slab + col_local * (S_v / QK8_0)
+                                        : states_out + (node.w * out_stride + head_col) / QK8_0;
 #pragma unroll
                 for (int b = 0; b < S_v / QK8_0; b++) {
                     float amax = 0.0f;
@@ -363,6 +392,13 @@ gated_delta_net_tree_cuda(const float * q,
                     }
                     if (lane_in_col == 0) {
                         o[b].d = __float2half(d);
+                    }
+                }
+                if constexpr (staged) {
+                    __syncthreads();
+                    int4 * g = (int4 *) (states_out + (node.w * out_stride + cta_col0) / QK8_0);
+                    for (int i = tid; i < slab_n; i += nthreads) {
+                        g[i] = slab[i];
                     }
                 }
             } else if constexpr (std::is_same<T, block_q5_1>::value) {

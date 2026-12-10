@@ -12100,6 +12100,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // the i-quant small-batch kernel (mmq-iq-small.cu): 2..32 columns, a partial row tile, split-K (K >= 40 blocks)
+    for (ggml_type t : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S}) {
+        for (int64_t n : {2, 3, 8, 9, 16, 17, 32}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 40, n, 512, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 64, n, 256*44, {1, 1}, {1, 1}));
+        }
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -12125,6 +12133,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t n : {1, 4, 8, 16}) {
         for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{17408, 5120}, {5120, 17408}, {10240, 5120}, {4*17408, 5120}, {4*5120, 17408}, {6144, 5120}, {5120, 6144}, {12288, 5120}, {1024, 5120}, {48, 5120}}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q2_K, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+    }
+    // the same at the 4x-wide (DRAM-streaming) shapes for the types of an unsloth UD-IQ2 draft, IQ2_KTP for reference
+    for (ggml_type t : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+                        GGML_TYPE_IQ4_XS, GGML_TYPE_Q3_K, GGML_TYPE_IQ2_KTP}) {
+        for (int64_t n : {1, 4, 8, 16, 32}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{4*17408, 5120}, {4*5120, 17408}}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+            }
         }
     }
 

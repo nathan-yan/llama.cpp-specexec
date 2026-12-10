@@ -392,6 +392,43 @@ static void dequantize_row_iq2_ktp_cuda(const void * vx, dst_t * y, const int64_
     dequantize_block_iq2_ktp<<<k / QK_K, 32, 0, stream>>>(vx, y);
 }
 
+// TR1K3 / TR2K5 (layout in ggml-common.h): one CUDA block per 256-weight block, thread j decodes weights 8j .. 8j+7
+// (8/V trellis steps, all in 32-weight group j/4).
+template<int V, int K, typename dst_t>
+static __global__ void dequantize_block_tr(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    constexpr int SB = 4 + 16 + 4 * (256 / V) * K / 8, NW = (256 / V) * K / 32;
+    const int64_t kb = blockIdx.x;
+    const int b = kb % 4, j = threadIdx.x;
+    const uint8_t * sb = (const uint8_t *) vx + (kb / 4) * SB;
+    const uint32_t * w = (const uint32_t *) (sb + 20 + b * NW * 4);
+    const int c = j / 4;
+    const float dl = *(const float *) sb * iq2ktp_scale_values[(sb[4 + 4*b + (c & 3)] >> 4*(c >> 2)) & 0xF];
+    dst_t * y = yy + kb * QK_K + 8 * j;
+#pragma unroll
+    for (int q = 0; q < 8 / V; ++q) {
+        const int t = (8 / V) * j + q, p = K * t, i = p >> 5;
+        const uint64_t win = (uint64_t) w[i] | ((uint64_t) w[i + 1 == NW ? 0 : i + 1] << 32);
+        uint32_t v = (uint32_t) ((win >> (p & 31)) & 0xFFFF) + 4096u;
+#pragma unroll
+        for (int e = 0; e < V; ++e) {
+            v *= 0xcbac1fedu;
+            y[V * q + e] = ggml_cuda_cast<dst_t>(dl * (float) ggml_cuda_dp4a((int) (v & 0x3f3f3f3fu), 0x01010101, -126));
+        }
+    }
+}
+
+template<typename dst_t>
+static void dequantize_row_tr1k3_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_TR_SB == 0);
+    dequantize_block_tr<1, 3><<<k / QK_K, 32, 0, stream>>>(vx, y);
+}
+
+template<typename dst_t>
+static void dequantize_row_tr2k5_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
+    GGML_ASSERT(k % QK_TR_SB == 0);
+    dequantize_block_tr<2, 5><<<k / QK_K, 32, 0, stream>>>(vx, y);
+}
+
 template<typename dst_t>
 static void dequantize_row_iq4_xs_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb = (k + QK_K - 1) / QK_K;
@@ -561,6 +598,10 @@ to_bf16_cuda_t ggml_get_to_bf16_cuda(ggml_type type) {
             return dequantize_row_iq4_xs_cuda;
         case GGML_TYPE_IQ2_KTP:
             return dequantize_row_iq2_ktp_cuda;
+        case GGML_TYPE_TR1K3:
+            return dequantize_row_tr1k3_cuda;
+        case GGML_TYPE_TR2K5:
+            return dequantize_row_tr2k5_cuda;
         case GGML_TYPE_IQ3_S:
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
@@ -623,6 +664,10 @@ to_fp16_cuda_t ggml_get_to_fp16_cuda(ggml_type type) {
             return dequantize_row_iq4_xs_cuda;
         case GGML_TYPE_IQ2_KTP:
             return dequantize_row_iq2_ktp_cuda;
+        case GGML_TYPE_TR1K3:
+            return dequantize_row_tr1k3_cuda;
+        case GGML_TYPE_TR2K5:
+            return dequantize_row_tr2k5_cuda;
         case GGML_TYPE_IQ3_S:
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:
@@ -682,6 +727,10 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
             return dequantize_row_iq4_xs_cuda;
         case GGML_TYPE_IQ2_KTP:
             return dequantize_row_iq2_ktp_cuda;
+        case GGML_TYPE_TR1K3:
+            return dequantize_row_tr1k3_cuda;
+        case GGML_TYPE_TR2K5:
+            return dequantize_row_tr2k5_cuda;
         case GGML_TYPE_IQ3_S:
             return dequantize_row_iq3_s_cuda;
         case GGML_TYPE_MXFP4:

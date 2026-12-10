@@ -9984,6 +9984,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 void ggml_compute_forward_ssm_conv(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    GGML_ASSERT(ggml_get_op_params_i32(dst, 0) == 0 && "ssm_conv_tree: CUDA only");
     switch (dst->src[0]->type) {
         case GGML_TYPE_F32:
             {

@@ -29,3 +29,37 @@ static __device__ __forceinline__ void iq2ktp_decode8(const uint32_t code, int &
 static __device__ __forceinline__ int iq2ktp_scale(const block_iq2_ktp_sb * sb, const int b, const int c) {
     return iq2ktp_scale_values[(sb->scales[4*b + (c & 3)] >> 4*(c >> 2)) & 0xF];
 }
+
+// TR1K3 (V 1, K 3) / TR2K5 (V 2, K 5), layout in ggml-common.h: superblocks of 1024 weights, {float d; scales[16];
+// four 256-weight blocks of (256/V)*K bits}. The state of step t is bits K*t .. K*t+15 of the block's circular bit
+// stream (little-endian 32-bit words); value e of the step is the IQ2_KTP codebook value e of the state.
+template<int V, int K> struct tr_layout {
+    static constexpr int NW = (256 / V) * K / 32;       // 32-bit words per 256-weight block
+    static constexpr int SB = 4 + 16 + 4 * NW * 4;      // bytes per superblock
+};
+
+// weights 8j .. 8j+7 of 256-weight block b of superblock sb as two packed int8 words
+template<int V, int K>
+static __device__ __forceinline__ void tr_decode8(const uint8_t * sb, const int b, const int j, int & lo, int & hi) {
+    constexpr int NW = tr_layout<V, K>::NW;
+    const uint32_t * w = (const uint32_t *) (sb + 20 + b * NW * 4);
+    int v8[8];
+#pragma unroll
+    for (int q = 0; q < 8 / V; ++q) {
+        const int t = (8 / V) * j + q, p = K * t, i = p >> 5;
+        const uint64_t win = (uint64_t) w[i] | ((uint64_t) w[i + 1 == NW ? 0 : i + 1] << 32);
+        uint32_t v = (uint32_t) ((win >> (p & 31)) & 0xFFFF) + 4096u;
+#pragma unroll
+        for (int e = 0; e < V; ++e) {
+            v *= 0xcbac1fedu;
+            v8[V * q + e] = ggml_cuda_dp4a((int) (v & 0x3f3f3f3fu), 0x01010101, -126);
+        }
+    }
+    lo = __byte_perm(__byte_perm(v8[0], v8[1], 0x0040), __byte_perm(v8[2], v8[3], 0x0040), 0x5410);
+    hi = __byte_perm(__byte_perm(v8[4], v8[5], 0x0040), __byte_perm(v8[6], v8[7], 0x0040), 0x5410);
+}
+
+// d * iq4k scale of 32-weight group c of block b
+static __device__ __forceinline__ float tr_scale(const uint8_t * sb, const int b, const int c) {
+    return *(const float *) sb * iq2ktp_scale_values[(sb[4 + 4*b + (c & 3)] >> 4*(c >> 2)) & 0xF];
+}

@@ -478,6 +478,31 @@ typedef struct {
 static_assert(sizeof(block_iq2_ktp_sb) == 276, "wrong iq2_ktp superblock size/padding");
 #define IQ2_KTP_TYPE_SIZE 69
 
+// TR1K3, TR2K5: QTIP-style bitshift trellis with IQ2_KTP's codebook and scales. Each 256-weight block is a circular
+// (tail-biting) bitstream of 256/V steps of K bits; step t covers weights V*t .. V*t + V-1 and its 16-bit state is
+// the stream's bits K*t .. K*t + 15 (modulo the stream length, little-endian bit order within 32-bit words), so the
+// next state is (state >> K) | (K new bits << (16 - K)). Weight V*t + i is d * iq2_ktp_scale[nibble] * cb(state, i),
+// cb as in IQ2_KTP (cb(state, 0) the first hash value, cb(state, 1) the second). The superblock layout:
+//   d          float scale of the superblock (1024 weights)
+//   scales     nibbles of the 32-weight groups, laid out as in IQ2_KTP
+//   qs         the 4 blocks' bitstreams, 96 (TR1K3) or 80 (TR2K5) bytes each
+// Rows must be a multiple of 1024 weights.
+#define QK_TR_SB 1024
+typedef struct {
+    float    d;
+    uint8_t  scales[16];
+    uint8_t  qs[4*96];
+} block_tr1k3_sb;
+static_assert(sizeof(block_tr1k3_sb) == 404, "wrong tr1k3 superblock size/padding");
+#define TR1K3_TYPE_SIZE 101
+typedef struct {
+    float    d;
+    uint8_t  scales[16];
+    uint8_t  qs[4*80];
+} block_tr2k5_sb;
+static_assert(sizeof(block_tr2k5_sb) == 340, "wrong tr2k5 superblock size/padding");
+#define TR2K5_TYPE_SIZE 85
+
 #endif // GGML_COMMON_DECL
 #endif // GGML_COMMON_DECL
 

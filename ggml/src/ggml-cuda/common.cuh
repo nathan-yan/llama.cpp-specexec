@@ -1100,6 +1100,22 @@ struct ggml_cuda_type_traits<GGML_TYPE_IQ2_KTP> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TR1K3> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 4;
+    static constexpr int qi = 16;
+    static constexpr int bs = TR1K3_TYPE_SIZE;
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TR2K5> {
+    static constexpr int qk = QK_K;
+    static constexpr int qr = 4;
+    static constexpr int qi = 16;
+    static constexpr int bs = TR2K5_TYPE_SIZE;
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS> {
     static constexpr int qk = QK_K;
     static constexpr int qr = QR2_XXS;
@@ -1276,9 +1292,20 @@ struct ggml_cuda_graph {
         if (graph != nullptr) {
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
+        for (cudaGraphExec_t e : extra_instances) {
+            CUDA_CHECK(cudaGraphExecDestroy(e));
+        }
+        for (cudaGraph_t g : extra_graphs) {
+            CUDA_CHECK(cudaGraphDestroy(g));
+        }
     }
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t instance = nullptr;
+    // the capture is cut into several graphs launched in order, the first small (GGML_CUDA_GRAPH_CHUNK0 kernels, 32;
+    // 0: one graph), then GGML_CUDA_GRAPH_CHUNK (512) each: the GPU starts after the first graph's launch instead of
+    // after the whole graph's (~0.13 us per node: ~250 us for a 1800-node draft forward)
+    std::vector<cudaGraph_t>     extra_graphs;
+    std::vector<cudaGraphExec_t> extra_instances;
     size_t num_nodes = 0;
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;

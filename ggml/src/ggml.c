@@ -877,6 +877,22 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq2_ktp,
         .from_float_ref           = NULL,
     },
+    [GGML_TYPE_TR1K3] = {
+        .type_name                = "tr1k3",
+        .blck_size                = QK_K,
+        .type_size                = TR1K3_TYPE_SIZE,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tr1k3,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_TR2K5] = {
+        .type_name                = "tr2k5",
+        .blck_size                = QK_K,
+        .type_size                = TR2K5_TYPE_SIZE,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tr2k5,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_IQ4_XS] = {
         .type_name                = "iq4_xs",
         .blck_size                = QK_K,
@@ -5696,6 +5712,41 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_ssm_conv_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * pool,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * src_rows,
+        struct ggml_tensor  * win,
+        struct ggml_tensor  * out_rows,
+        struct ggml_tensor  * out_slots) {
+    GGML_ASSERT(ggml_is_matrix(c) && c->ne[0] == 4 && c->type == GGML_TYPE_F32 && ggml_is_contiguous(c));
+    const int64_t d_inner = c->ne[1];
+    const int64_t n       = x->ne[1];
+    GGML_ASSERT(pool->ne[0] == d_inner && (pool->type == GGML_TYPE_F32 || pool->type == GGML_TYPE_BF16) && ggml_is_contiguous(pool));
+    GGML_ASSERT(x->ne[0] == d_inner && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && ggml_is_matrix(x));
+    GGML_ASSERT(src_rows->type == GGML_TYPE_I32 && ggml_is_vector(src_rows) && ggml_is_contiguous(src_rows));
+    GGML_ASSERT(win->type == GGML_TYPE_I32 && ggml_nelements(win) == 4 * n && ggml_is_contiguous(win));
+    GGML_ASSERT(out_rows->type == GGML_TYPE_I32 && ggml_is_vector(out_rows) && ggml_is_contiguous(out_rows));
+    GGML_ASSERT(out_slots->type == GGML_TYPE_I64 && ggml_nelements(out_slots) == ggml_nelements(out_rows) && ggml_is_contiguous(out_slots));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n);
+
+    ggml_set_op_params_i32(result, 0, 1);   // tree form
+
+    result->op     = GGML_OP_SSM_CONV;
+    result->src[0] = pool;
+    result->src[1] = c;
+    result->src[2] = x;
+    result->src[3] = src_rows;
+    result->src[4] = win;
+    result->src[5] = out_rows;
+    result->src[6] = out_slots;
 
     return result;
 }

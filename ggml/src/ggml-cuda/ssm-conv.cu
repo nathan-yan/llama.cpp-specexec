@@ -1,6 +1,7 @@
 #include "common.cuh"
 #include "ssm-conv.cuh"
 #include "unary.cuh"
+#include "convert.cuh"
 
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
@@ -157,7 +158,73 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
+// ggml_ssm_conv_tree: one thread per channel, so a thread reads and writes only its own channel of the pool; the
+// source rows are staged in shared memory before any pool row is written. Sums and roundings as the unfused graph
+// (get_rows, concat, get_rows, ssm_conv with j = 0..3, silu, get_rows, set_rows)
+template <typename T>
+static __global__ void ssm_conv_tree_f32(const T * pool, const float * w, const float * x, const int * src_rows,
+                                         const int * win, const int * out_rows, const int64_t * out_slots,
+                                         float * dst, T * pool_out, const int d_inner, const int n, const int n_src,
+                                         const int n_out, const int64_t x_stride) {
+    extern __shared__ float s_src[];   // [n_src][blockDim.x]
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d_inner) {
+        return;
+    }
+    for (int r = 0; r < n_src; r++) {
+        s_src[r * blockDim.x + threadIdx.x] = ggml_cuda_cast<float>(pool[(int64_t) src_rows[r] * d_inner + c]);
+    }
+    auto X = [&](int i) -> float {
+        return i < n_src ? s_src[i * blockDim.x + threadIdx.x] : x[(int64_t) (i - n_src) * x_stride + c];
+    };
+    float wc[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        wc[j] = w[c * 4 + j];
+    }
+    for (int t = 0; t < n; t++) {
+        float sumf = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            sumf += X(win[4 * t + j]) * wc[j];
+        }
+        dst[(int64_t) t * d_inner + c] = ggml_cuda_op_silu_single(sumf);
+    }
+    for (int i = 0; i < n_out; i++) {
+        pool_out[out_slots[i] * d_inner + c] = ggml_cuda_cast<T>(X(out_rows[i]));
+    }
+}
+
+static void ggml_cuda_op_ssm_conv_tree(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_tensor * pool = dst->src[0];
+    const ggml_tensor * w     = dst->src[1];
+    const ggml_tensor * x     = dst->src[2];
+    const int d_inner = (int) w->ne[1];
+    const int n       = (int) x->ne[1];
+    const int n_src   = (int) ggml_nelements(dst->src[3]);
+    const int n_out   = (int) ggml_nelements(dst->src[5]);
+    const int threads = 64;   // 160 blocks for 10240 channels on 46 SMs
+    const size_t smem = (size_t) n_src * threads * sizeof(float);
+    const dim3 grid((d_inner + threads - 1) / threads);
+#define SSM_CONV_TREE_ARGS(T) \
+        (const T *) pool->data, (const float *) w->data, (const float *) x->data, (const int *) dst->src[3]->data, \
+        (const int *) dst->src[4]->data, (const int *) dst->src[5]->data, (const int64_t *) dst->src[6]->data, \
+        (float *) dst->data, (T *) pool->data, d_inner, n, n_src, n_out, (int64_t) (x->nb[1] / sizeof(float))
+    if (pool->type == GGML_TYPE_BF16) {
+        ssm_conv_tree_f32<nv_bfloat16><<<grid, threads, smem, ctx.stream()>>>(SSM_CONV_TREE_ARGS(nv_bfloat16));
+    } else {
+        GGML_ASSERT(pool->type == GGML_TYPE_F32);
+        ssm_conv_tree_f32<float><<<grid, threads, smem, ctx.stream()>>>(SSM_CONV_TREE_ARGS(float));
+    }
+#undef SSM_CONV_TREE_ARGS
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
+    if (ggml_get_op_params_i32(dst, 0) != 0) {
+        GGML_ASSERT(bias_add_node == nullptr && silu_dst == nullptr);
+        ggml_cuda_op_ssm_conv_tree(ctx, dst);
+        return;
+    }
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight
     const bool fuse_bias = bias_add_node != nullptr;

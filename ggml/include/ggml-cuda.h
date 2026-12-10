@@ -38,6 +38,10 @@ GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char 
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
 
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
+
+// a device buffer over mapped pinned host memory (zero-copy: kernels read it over PCIe), not freed with the buffer;
+// nullptr when host_ptr is not mapped into the device's address space
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_cuda_buffer_from_host_ptr(int device, void * host_ptr, size_t size);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
