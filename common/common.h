@@ -334,6 +334,8 @@ struct common_params_speculative_draft {
 
     float p_split = 0.1f; // speculative decoding split probability
     float p_min   = 0.0f; // minimum speculative decoding probability (greedy)
+    float temp    = 1.0f; // tree drafting: temperature of the draft probabilities used to grow the tree
+    float p_max   = 0.9f; // tree drafting: cap of the most likely draft token, the excess goes to the other tokens
 
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
@@ -380,6 +382,9 @@ struct common_params_speculative {
 
     double synth_len = -1.0;
     std::vector<double> synth_rates;
+
+    int32_t n_buffer = 10; // specexec: target number of buffered output tokens (0 = no buffering)
+    std::string trace_file; // specexec: write the draft tree of each round to this json file
 
     // used by Simple, MTP, Eagle3, etc. - all methods that require some kind of draft model
     common_params_speculative_draft draft;

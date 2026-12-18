@@ -869,6 +869,30 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_iq4_nl,
         .from_float_ref           = (ggml_from_float_t)quantize_row_iq4_nl_ref,
     },
+    [GGML_TYPE_IQ2_KTP] = {
+        .type_name                = "iq2_ktp",
+        .blck_size                = QK_K,
+        .type_size                = IQ2_KTP_TYPE_SIZE,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_iq2_ktp,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_TR1K3] = {
+        .type_name                = "tr1k3",
+        .blck_size                = QK_K,
+        .type_size                = TR1K3_TYPE_SIZE,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tr1k3,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_TR2K5] = {
+        .type_name                = "tr2k5",
+        .blck_size                = QK_K,
+        .type_size                = TR2K5_TYPE_SIZE,
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_tr2k5,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_IQ4_XS] = {
         .type_name                = "iq4_xs",
         .blck_size                = QK_K,
@@ -5692,6 +5716,41 @@ struct ggml_tensor * ggml_ssm_conv(
     return result;
 }
 
+struct ggml_tensor * ggml_ssm_conv_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * pool,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * src_rows,
+        struct ggml_tensor  * win,
+        struct ggml_tensor  * out_rows,
+        struct ggml_tensor  * out_slots) {
+    GGML_ASSERT(ggml_is_matrix(c) && c->ne[0] == 4 && c->type == GGML_TYPE_F32 && ggml_is_contiguous(c));
+    const int64_t d_inner = c->ne[1];
+    const int64_t n       = x->ne[1];
+    GGML_ASSERT(pool->ne[0] == d_inner && (pool->type == GGML_TYPE_F32 || pool->type == GGML_TYPE_BF16) && ggml_is_contiguous(pool));
+    GGML_ASSERT(x->ne[0] == d_inner && x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float) && ggml_is_matrix(x));
+    GGML_ASSERT(src_rows->type == GGML_TYPE_I32 && ggml_is_vector(src_rows) && ggml_is_contiguous(src_rows));
+    GGML_ASSERT(win->type == GGML_TYPE_I32 && ggml_nelements(win) == 4 * n && ggml_is_contiguous(win));
+    GGML_ASSERT(out_rows->type == GGML_TYPE_I32 && ggml_is_vector(out_rows) && ggml_is_contiguous(out_rows));
+    GGML_ASSERT(out_slots->type == GGML_TYPE_I64 && ggml_nelements(out_slots) == ggml_nelements(out_rows) && ggml_is_contiguous(out_slots));
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n);
+
+    ggml_set_op_params_i32(result, 0, 1);   // tree form
+
+    result->op     = GGML_OP_SSM_CONV;
+    result->src[0] = pool;
+    result->src[1] = c;
+    result->src[2] = x;
+    result->src[3] = src_rows;
+    result->src[4] = win;
+    result->src[5] = out_rows;
+    result->src[6] = out_slots;
+
+    return result;
+}
+
 // ggml_ssm_scan
 
 struct ggml_tensor * ggml_ssm_scan(
@@ -6426,6 +6485,90 @@ struct ggml_tensor * ggml_gated_delta_net(
     result->src[5] = state;
 
     return result;
+}
+
+static struct ggml_tensor * ggml_gated_delta_net_tree_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * tree,
+        int64_t               n_out,
+        int64_t               n_stack,
+        bool                  pool) {
+    GGML_ASSERT(ggml_is_contiguous_rows(q));
+    GGML_ASSERT(ggml_is_contiguous_rows(k));
+    GGML_ASSERT(ggml_is_contiguous_rows(v));
+    GGML_ASSERT(ggml_is_contiguous(g));
+    GGML_ASSERT(ggml_is_contiguous(beta));
+    GGML_ASSERT(ggml_is_contiguous(state));
+    GGML_ASSERT(ggml_is_contiguous(tree));
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && beta->type == GGML_TYPE_F32);
+    GGML_ASSERT(state->type == GGML_TYPE_F32 || (pool && (state->type == GGML_TYPE_F16 || state->type == GGML_TYPE_BF16 || state->type == GGML_TYPE_Q8_0 || state->type == GGML_TYPE_Q5_1)));
+    GGML_ASSERT(tree->type == GGML_TYPE_I32);
+
+    const int64_t S_v      = v->ne[0];
+    const int64_t H        = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+
+    GGML_ASSERT(v->ne[3] == 1 && q->ne[3] == 1 && k->ne[3] == 1);
+    GGML_ASSERT(g->ne[0] == 1 || g->ne[0] == S_v);
+    GGML_ASSERT(beta->ne[0] == 1);
+    GGML_ASSERT(state->ne[0] == S_v && state->ne[1] == S_v && state->ne[2] == H);
+    GGML_ASSERT(tree->ne[0] == 4 && tree->ne[1] == n_tokens);
+    GGML_ASSERT(n_out >= 0 && n_stack >= 0);
+
+    const int64_t state_rows = (n_out + n_stack) * S_v;
+    const int64_t ne[4] = { S_v * H, n_tokens + state_rows, 1, 1 };
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
+
+    ggml_set_op_params_i32(result, 0, 1);
+    ggml_set_op_params_i32(result, 1, (int32_t) n_out);
+    ggml_set_op_params_i32(result, 2, (int32_t) n_stack);
+    ggml_set_op_params_i32(result, 3, pool ? 1 : 0);
+
+    result->op     = GGML_OP_GATED_DELTA_NET;
+    result->src[0] = q;
+    result->src[1] = k;
+    result->src[2] = v;
+    result->src[3] = g;
+    result->src[4] = beta;
+    result->src[5] = state;
+    result->src[6] = tree;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_gated_delta_net_tree(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * tree,
+        int64_t               n_out,
+        int64_t               n_stack) {
+    return ggml_gated_delta_net_tree_impl(ctx, q, k, v, g, beta, state, tree, n_out, n_stack, false);
+}
+
+struct ggml_tensor * ggml_gated_delta_net_tree_pool(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * pool,
+        struct ggml_tensor  * tree,
+        int64_t               n_stack) {
+    return ggml_gated_delta_net_tree_impl(ctx, q, k, v, g, beta, pool, tree, 0, n_stack, true);
 }
 
 // ggml_lightning_indexer

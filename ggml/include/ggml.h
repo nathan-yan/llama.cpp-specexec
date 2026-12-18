@@ -430,7 +430,10 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
-        GGML_TYPE_COUNT   = 43,
+        GGML_TYPE_IQ2_KTP = 43, // ik_llama.cpp IQ2_KT values in a GPU layout: 1024-weight superblocks of 276 bytes, declared as 256-weight blocks of 69 bytes
+        GGML_TYPE_TR1K3   = 44, // bitshift trellis, 1 weight per 3-bit step (3.156 bpw): 1024-weight superblocks of 404 bytes, declared as 256-weight blocks of 101 bytes
+        GGML_TYPE_TR2K5   = 45, // bitshift trellis, 2 weights per 5-bit step (2.656 bpw): 1024-weight superblocks of 340 bytes, declared as 256-weight blocks of 85 bytes
+        GGML_TYPE_COUNT   = 46,
     };
 
     // [TAG_GGML_PREC]
@@ -2526,6 +2529,21 @@ extern "C" {
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
 
+    // tree form of a length-4 causal conv followed by SiLU, for tokens whose predecessors are rows of a pool of
+    // conv states: with X = [pool rows src_rows | x], token t's output is silu(sum_j X[win[4t+j]] * c[j]) per channel,
+    // and pool row out_slots[i] is set to X[out_rows[i]] (in place, after every pool row has been read).
+    // pool [d_inner, rows] f32/bf16, c [4, d_inner], x [d_inner, n] f32, src_rows/win/out_rows i32, out_slots i64.
+    // Result [d_inner, n] f32
+    GGML_API struct ggml_tensor * ggml_ssm_conv_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * pool,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * src_rows,
+            struct ggml_tensor  * win,
+            struct ggml_tensor  * out_rows,
+            struct ggml_tensor  * out_slots);
+
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
             struct ggml_tensor  * s,
@@ -2658,6 +2676,43 @@ extern "C" {
             struct ggml_tensor  * beta,
             struct ggml_tensor  * state,
             int64_t               K);
+
+    // gated delta net over a token tree (one sequence). Tokens are processed in order; the
+    // state a token starts from is chosen per token by `tree`, I32 [4, n_tokens]:
+    //   tree[0, t] = in_state  : >= 0 start from `state[..., in_state]` (state holds any number of states)
+    //   tree[1, t] = load_stack: >= 0 (with in_state < 0) start from stack slot load_stack
+    //                            both < 0: continue from the state left by token t-1
+    //   tree[2, t] = save_stack: >= 0 store the state after token t in stack slot save_stack
+    //   tree[3, t] = out_slot  : >= 0 store the state after token t in output slot out_slot
+    // With the tokens in depth-first order, one stack slot per branching depth replays any tree
+    // without a state per node. The output packs the attention scores [S_v, H_v, n_tokens],
+    // then n_out states [S_v, S_v, H_v, n_out], then n_stack scratch states.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_tree(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * tree,
+            int64_t               n_out,
+            int64_t               n_stack);
+
+    // pool form of ggml_gated_delta_net_tree: `pool` [S_v, S_v, H_v, n_pool] (F32, F16, BF16, Q8_0 or Q5_1) holds the
+    // states, tree[0, t] (in_state) and tree[3, t] (out_slot) index its slots, and the states after
+    // the tokens with out_slot >= 0 are written into it in place (no slot may be both read and written
+    // by different tokens of one call). The output packs the attention scores, then n_stack scratch states.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_tree_pool(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * pool,
+            struct ggml_tensor  * tree,
+            int64_t               n_stack);
 
     // DSA lightning indexer
     //

@@ -293,6 +293,31 @@ static void ggml_cuda_flash_attn_ext_mma_f16(ggml_backend_cuda_context & ctx, gg
     const ggml_tensor * V    = dst->src[2];
     const ggml_tensor * mask = dst->src[3];
 
+    // q8_0 K/V with head size 256 and an even GQA ratio up to 8: the MMA kernel reads the cache in place instead of converting all of
+    // it to f16 on every call (that conversion grows with the context and its buffers stay allocated)
+    {
+        float max_bias = 0.0f;
+        memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+        static const bool convert = getenv("GGML_CUDA_FA_Q8_CONVERT") != nullptr;
+        if (!convert && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 && Q->ne[0] == 256 && V->ne[0] == 256 &&
+                mask && max_bias == 0.0f && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[2] / K->ne[2]) % 2 == 0 && Q->ne[2] / K->ne[2] <= 8 &&
+                ampere_mma_available(cc)) {
+            // <= 16 rows (a draft tree level is 8): all of a KV head's query heads in one block (8 slots for GQA <= 8),
+            // so each K/V tile is read and dequantized once per KV head instead of once per pair of query heads.
+            // Wider batches (target verification) have enough math per tile to pack pairs and use 32 rows per block.
+            if (Q->ne[1] <= 2) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  2, 8, true>(ctx, dst);
+            } else if (Q->ne[1] <= 4) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  4, 8, true>(ctx, dst);
+            } else if (Q->ne[1] <= 16) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256,  8, 8, true>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2, true>(ctx, dst);
+            }
+            return;
+        }
+    }
+
     switch (Q->ne[0]) {
         case 64:
             GGML_ASSERT(V->ne[0] == 64);

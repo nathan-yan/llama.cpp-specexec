@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <mutex>
+#include <regex>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -594,6 +596,29 @@ bool IMatrixCollector::collect_imatrix(struct ggml_tensor * t, bool ask, void * 
 
     const char * data = is_host ? (const char *) src1->data : m_src1_data.data();
     GGML_ASSERT(src1->nb[0] == ggml_element_size(src1));
+
+    // IMATRIX_DUMP_DIR + IMATRIX_DUMP_REGEX (+ IMATRIX_DUMP_MAX tokens per tensor): append the
+    // matmul's input rows as f16 to <dir>/<weight name>.f16, for full-Hessian (GPTQ) experiments
+    static const char * dump_dir = getenv("IMATRIX_DUMP_DIR");
+    if (dump_dir && t->op == GGML_OP_MUL_MAT) {
+        static const std::regex dump_re(getenv("IMATRIX_DUMP_REGEX") ? getenv("IMATRIX_DUMP_REGEX") : "$^");
+        static const int64_t dump_max = getenv("IMATRIX_DUMP_MAX") ? atoll(getenv("IMATRIX_DUMP_MAX")) : 65536;
+        static std::map<std::string, int64_t> dumped;
+        if (std::regex_match(wname, dump_re) && dumped[wname] < dump_max) {
+            const int64_t nrows = std::min<int64_t>(ggml_nrows(src1), dump_max - dumped[wname]);
+            GGML_ASSERT(src1->ne[2] * src1->ne[3] == 1 || nrows <= src1->ne[1]);
+            std::vector<ggml_fp16_t> buf(src1->ne[0]);
+            FILE * f = fopen((std::string(dump_dir) + "/" + wname + ".f16").c_str(), "ab");
+            GGML_ASSERT(f);
+            for (int64_t r = 0; r < nrows; ++r) {
+                const float * row = (const float *) (data + r * src1->nb[1]);
+                ggml_fp32_to_fp16_row(row, buf.data(), src1->ne[0]);
+                fwrite(buf.data(), sizeof(ggml_fp16_t), src1->ne[0], f);
+            }
+            fclose(f);
+            dumped[wname] += nrows;
+        }
+    }
 
     // this has been adapted to the new format of storing merged experts in a single 3d tensor
     // ref: https://github.com/ggml-org/llama.cpp/pull/6387

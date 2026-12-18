@@ -459,6 +459,50 @@ typedef struct {
 } block_iq4_xs;
 static_assert(sizeof(block_iq4_xs) == sizeof(ggml_half) + sizeof(uint16_t) + QK_K/64 + QK_K/2, "wrong iq4_xs block size/padding");
 
+// IQ2_KTP: ik_llama.cpp's IQ2_KT (2.125 bpw trellis-style VQ: 8 weights per 16-bit code into a fixed hashed
+// codebook, a 4-bit sub-scale per 32 weights, one float scale per row) repacked for small-batch GPU matmuls.
+// A superblock covers 1024 weights (4 blocks of 256):
+//   d          the row scale, ik's 1.05 inference factor already applied
+//   scales     block b, 32-weight group c: (scales[4b + c%4] >> 4*(c/4)) & 0xF indexes kvalues_iq4nl-like iq4k values
+//   qs         block b, position 8t + c: the code of weights 32c + 8t .. 32c + 8t + 7 of the block (t 0..3, c 0..7),
+//              so the 8 codes one mma lane needs are 16 contiguous bytes
+// Weight value: d * iq2ktp_scale[nibble] * cb(code, i), cb(code, i) = sum of the 4 bytes of
+// ((code + 4096) * 0xCBAC1FED^(i+1)) & 0x3F3F3F3F, minus 126.
+// To ggml the type is 256-weight blocks of 69 bytes (276 / 4), so rows must be a multiple of 1024 weights.
+#define QK_IQ2_KTP_SB 1024
+typedef struct {
+    float    d;
+    uint8_t  scales[16];
+    uint16_t qs[128];
+} block_iq2_ktp_sb;
+static_assert(sizeof(block_iq2_ktp_sb) == 276, "wrong iq2_ktp superblock size/padding");
+#define IQ2_KTP_TYPE_SIZE 69
+
+// TR1K3, TR2K5: QTIP-style bitshift trellis with IQ2_KTP's codebook and scales. Each 256-weight block is a circular
+// (tail-biting) bitstream of 256/V steps of K bits; step t covers weights V*t .. V*t + V-1 and its 16-bit state is
+// the stream's bits K*t .. K*t + 15 (modulo the stream length, little-endian bit order within 32-bit words), so the
+// next state is (state >> K) | (K new bits << (16 - K)). Weight V*t + i is d * iq2_ktp_scale[nibble] * cb(state, i),
+// cb as in IQ2_KTP (cb(state, 0) the first hash value, cb(state, 1) the second). The superblock layout:
+//   d          float scale of the superblock (1024 weights)
+//   scales     nibbles of the 32-weight groups, laid out as in IQ2_KTP
+//   qs         the 4 blocks' bitstreams, 96 (TR1K3) or 80 (TR2K5) bytes each
+// Rows must be a multiple of 1024 weights.
+#define QK_TR_SB 1024
+typedef struct {
+    float    d;
+    uint8_t  scales[16];
+    uint8_t  qs[4*96];
+} block_tr1k3_sb;
+static_assert(sizeof(block_tr1k3_sb) == 404, "wrong tr1k3 superblock size/padding");
+#define TR1K3_TYPE_SIZE 101
+typedef struct {
+    float    d;
+    uint8_t  scales[16];
+    uint8_t  qs[4*80];
+} block_tr2k5_sb;
+static_assert(sizeof(block_tr2k5_sb) == 340, "wrong tr2k5 superblock size/padding");
+#define TR2K5_TYPE_SIZE 85
+
 #endif // GGML_COMMON_DECL
 #endif // GGML_COMMON_DECL
 

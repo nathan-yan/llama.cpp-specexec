@@ -2764,6 +2764,70 @@ void dequantize_row_iq4_xs(const block_iq4_xs * GGML_RESTRICT x, float * GGML_RE
     }
 }
 
+static const int8_t iq2_ktp_scale_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// x must start a superblock: whole rows, or a whole tensor of rows (ne0 % 1024 == 0).
+void dequantize_row_iq2_ktp(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_IQ2_KTP_SB == 0);
+    const block_iq2_ktp_sb * x = (const block_iq2_ktp_sb *) vx;
+    for (int64_t s = 0; s < k / QK_IQ2_KTP_SB; ++s) {
+        const float d = x[s].d;
+        for (int b = 0; b < 4; ++b) {
+            for (int c = 0; c < 8; ++c) {
+                const float dl = d * iq2_ktp_scale_values[(x[s].scales[4*b + c%4] >> 4*(c/4)) & 0xF];
+                for (int t = 0; t < 4; ++t) {
+                    uint32_t v = (uint32_t) x[s].qs[32*b + 8*t + c] + 4096;
+                    float * yy = y + s*QK_IQ2_KTP_SB + 256*b + 32*c + 8*t;
+                    for (int i = 0; i < 8; ++i) {
+                        v *= 0xCBAC1FEDu;
+                        const uint32_t m = v & 0x3F3F3F3Fu;
+                        yy[i] = dl * (int) ((m & 0xFF) + ((m >> 8) & 0xFF) + ((m >> 16) & 0xFF) + (m >> 24) - 126);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// TR1K3 / TR2K5 (layout in ggml-common.h). One 256-weight block: n = 256/V steps of K bits in nw = n*K/32 words.
+static void dequantize_block_tr(const float d, const uint8_t * scales, int b, const uint8_t * qs, float * y, int V, int K) {
+    const int n = 256 / V, nw = n * K / 32;
+    uint32_t w[24];
+    memcpy(w, qs, nw * 4);
+    for (int t = 0; t < n; ++t) {
+        const int p = K * t, i = p >> 5, s = p & 31;
+        const uint64_t win = (uint64_t) w[i] | ((uint64_t) w[(i + 1) % nw] << 32);
+        uint32_t v = (uint32_t) ((win >> s) & 0xFFFF) + 4096;
+        for (int j = 0; j < V; ++j) {
+            const int c = (V * t + j) / 32;
+            const float dl = d * iq2_ktp_scale_values[(scales[4*b + c%4] >> 4*(c/4)) & 0xF];
+            v *= 0xCBAC1FEDu;
+            const uint32_t m = v & 0x3F3F3F3Fu;
+            y[V * t + j] = dl * (int) ((m & 0xFF) + ((m >> 8) & 0xFF) + ((m >> 16) & 0xFF) + (m >> 24) - 126);
+        }
+    }
+}
+
+void dequantize_row_tr1k3(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TR_SB == 0);
+    const block_tr1k3_sb * x = (const block_tr1k3_sb *) vx;
+    for (int64_t s = 0; s < k / QK_TR_SB; ++s) {
+        for (int b = 0; b < 4; ++b) {
+            dequantize_block_tr(x[s].d, x[s].scales, b, x[s].qs + 96*b, y + s*QK_TR_SB + 256*b, 1, 3);
+        }
+    }
+}
+
+void dequantize_row_tr2k5(const void * GGML_RESTRICT vx, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_TR_SB == 0);
+    const block_tr2k5_sb * x = (const block_tr2k5_sb *) vx;
+    for (int64_t s = 0; s < k / QK_TR_SB; ++s) {
+        for (int b = 0; b < 4; ++b) {
+            dequantize_block_tr(x[s].d, x[s].scales, b, x[s].qs + 80*b, y + s*QK_TR_SB + 256*b, 2, 5);
+        }
+    }
+}
+
 //===================================== Q8_K ==============================================
 
 void quantize_row_q8_K_ref(const float * GGML_RESTRICT x, block_q8_K * GGML_RESTRICT y, int64_t k) {
@@ -5616,6 +5680,33 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_IQ4_XS:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq4_xs, data, nb);
+            } break;
+        case GGML_TYPE_IQ2_KTP:
+            {
+                if (nbytes % sizeof(block_iq2_ktp_sb) != 0) {
+                    fprintf(stderr, "%s: invalid iq2_ktp size %zu\n", __func__, nbytes);
+                    return false;
+                }
+                const block_iq2_ktp_sb * q = (const block_iq2_ktp_sb *) data;
+                for (size_t i = 0; i < nbytes / sizeof(block_iq2_ktp_sb); ++i) {
+                    if (!validate_float(q[i].d, i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_TR1K3:
+        case GGML_TYPE_TR2K5:
+            {
+                const size_t sbs = type == GGML_TYPE_TR1K3 ? sizeof(block_tr1k3_sb) : sizeof(block_tr2k5_sb);
+                if (nbytes % sbs != 0) {
+                    fprintf(stderr, "%s: invalid %s size %zu\n", __func__, ggml_type_name(type), nbytes);
+                    return false;
+                }
+                for (size_t i = 0; i < nbytes / sbs; ++i) {
+                    if (!validate_float(*(const float *) ((const char *) data + i*sbs), i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_IQ4_NL:
             {

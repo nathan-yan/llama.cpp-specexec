@@ -259,6 +259,11 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+        // pinned host memory, for weights streamed to the device by op offload
+        auto * host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (host_buft) {
+            buft_list[ggml_backend_buft_name(host_buft)] = host_buft;
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {
@@ -4187,6 +4192,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
+        {"--spec-buffer"}, "N",
+        string_format("target number of buffered output tokens, printed at a steady rate, 0 = print as generated (default: %d)", params.speculative.n_buffer),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.n_buffer = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}));
+    add_opt(common_arg(
+        {"--spec-trace"}, "FNAME",
+        "write the prompt and the draft tree of each round to a json file (default: none)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.trace_file = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}));
+    add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),
         [](common_params & params, int value) {
@@ -4240,6 +4262,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.p_min = std::stof(value);
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_P_MIN"));
+    add_opt(common_arg(
+        {"--spec-draft-temp"}, "T",
+        string_format("temperature of the draft probabilities used to grow the tree, > 1 spreads the tree over more branches (default: %.2f)", (double)params.speculative.draft.temp),
+        [](common_params & params, const std::string & value) {
+            const float temp = std::stof(value);
+            if (temp <= 0.0f) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.temp = temp;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}));
+    add_opt(common_arg(
+        {"--spec-draft-p-max"}, "P",
+        string_format("cap the draft probability of the most likely token at P (0.5 to 1), the excess goes to the other tokens, 1 = no cap (default: %.2f)", (double)params.speculative.draft.p_max),
+        [](common_params & params, const std::string & value) {
+            const float p_max = std::stof(value);
+            if (p_max < 0.5f || p_max > 1.0f) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.p_max = p_max;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE}));
     add_opt(common_arg(
         {"--spec-draft-backend-sampling"},
         {"--no-spec-draft-backend-sampling"},
