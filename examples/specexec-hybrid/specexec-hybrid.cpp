@@ -46,7 +46,7 @@ static std::vector<llama_token> stock_greedy(llama_model * model, const std::vec
 // llama-perplexity --kl-divergence on this engine's streamed target: same file, same chunks
 // (BOS first when the vocab adds one), same rows (n_ctx/2 .. n_ctx-2) and the same math, so a
 // target stock llama.cpp cannot run (--residual) is scored like one it can
-static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama_vocab * vocab, const std::string & path, int max_chunks) {
+static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama_vocab * vocab, const std::string & path, int max_chunks, const std::string & dump) {
     std::ifstream in(path, std::ios::binary);
     char magic[8];
     in.read(magic, 8);
@@ -70,6 +70,9 @@ static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama
     struct acc_t { double nll = 0, nll2 = 0, nllb = 0, nllb2 = 0, nn = 0, kld = 0, kld2 = 0, pd2 = 0, pd4 = 0; long same = 0, n = 0; } tot;
     std::vector<uint16_t> base((size_t) nr * nv);
     std::vector<float> lg((size_t) nr * V);
+    std::vector<float> kls;                       // every row's KL, for the percentiles llama-perplexity prints
+    std::vector<float> nlls;                      // every row's (target NLL, base NLL) of the text's next token
+    kls.reserve((size_t) n_chunk * nr);
     const int n_thr = std::max(1u, std::thread::hardware_concurrency());
     const double t0 = now_s();
     for (int ci = 0; ci < n_chunk; ++ci) {
@@ -87,6 +90,7 @@ static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama
         st.get_full(lg, lg.size() / ggml_nelements(st.lg0));
 
         std::vector<acc_t> part(n_thr);
+        std::vector<float> ckl(nr), cnll(2 * (size_t) nr);
         std::vector<std::thread> th;
         for (int t = 0; t < n_thr; ++t) th.emplace_back([&, t] {
             acc_t & a = part[t];
@@ -111,13 +115,15 @@ static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama
                     if (i == 0 || lpb > pbmax) { pbmax = lpb; imaxb = i; }
                     if (lpb > -16.f) kl += expf(lpb) * (lpb - l[i] + mlse);
                 }
-                a.kld += kl; a.kld2 += kl * kl;
+                a.kld += kl; a.kld2 += kl * kl; ckl[r] = (float) kl; cnll[2 * r] = nll; cnll[2 * r + 1] = nllb;
                 const double pd = expf(-nll) - expf(-nllb);
                 a.pd2 += pd * pd; a.pd4 += pd * pd * pd * pd;
                 a.same += imax == imaxb; a.n++;
             }
         });
         for (auto & t : th) t.join();
+        kls.insert(kls.end(), ckl.begin(), ckl.end());
+        nlls.insert(nlls.end(), cnll.begin(), cnll.end());
         for (const auto & a : part) {
             tot.nll += a.nll; tot.nll2 += a.nll2; tot.nllb += a.nllb; tot.nllb2 += a.nllb2; tot.nn += a.nn;
             tot.kld += a.kld; tot.kld2 += a.kld2; tot.pd2 += a.pd2; tot.pd4 += a.pd4; tot.same += a.same; tot.n += a.n;
@@ -132,6 +138,23 @@ static void kl_eval(target_t & tgt, streamer_t & st, memory_t & mem, const llama
                 ci + 1, exp(lp), exp(lpb), lp - lpb, rat_unc, tot.kld / n, unc(tot.kld, tot.kld2),
                 100 * sqrt(tot.pd2 / n), 100 * top, 100 * sqrt(top * (1 - top) / (n - 1)), (now_s() - t0) / (ci + 1));
     }
+    if (!dump.empty()) {
+        FILE * f = fopen(dump.c_str(), "wb");
+        if (!f || fwrite(kls.data(), sizeof(float), kls.size(), f) != kls.size()) DIE("cannot write %s", dump.c_str());
+        fclose(f);
+        const std::string dn = dump + ".nll";     // float32 pairs (target, base) per row
+        f = fopen(dn.c_str(), "wb");
+        if (!f || fwrite(nlls.data(), sizeof(float), nlls.size(), f) != nlls.size()) DIE("cannot write %s", dn.c_str());
+        fclose(f);
+    }
+    if (kls.empty()) return;
+    std::vector<float> s = kls;
+    std::sort(s.begin(), s.end());
+    // llama-perplexity's percentile: linear between the two nearest ranks
+    auto pct = [&s](double p) { const double x = p * (s.size() - 1); const size_t i = (size_t) x; const double fr = x - i;
+                                return i + 1 < s.size() ? s[i] * (1 - fr) + s[i + 1] * fr : (double) s[i]; };
+    fprintf(stderr, "KLD over %zu tokens: mean %.6f  median %.6f  90%% %.6f  95%% %.6f  99%% %.6f  99.9%% %.6f  max %.6f\n",
+            s.size(), tot.kld / tot.n, pct(0.5), pct(0.9), pct(0.95), pct(0.99), pct(0.999), (double) s.back());
 }
 
 // --kl-text: the target against another run of itself (another KV cache type, say) at the end of long
@@ -263,7 +286,7 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> prompt = tokenize(vocab, args.chat ? chat_text(args.prompt) : args.prompt, !args.chat);
     if (args.bench.empty()) fprintf(stderr, "prompt: %zu tokens\n", prompt.size());
     if (!args.kl_base.empty()) {
-        kl_eval(*eng.tgt, *eng.streamer, eng.mem, vocab, args.kl_base, args.kl_chunks);
+        kl_eval(*eng.tgt, *eng.streamer, eng.mem, vocab, args.kl_base, args.kl_chunks, args.kl_dump);
         return 0;
     }
     if (!args.kl_text.empty()) {
@@ -320,10 +343,11 @@ int main(int argc, char ** argv) {
                 fflush(g_dist);
             }
             const double tps = g.out.size() / g.t_gen;
-            printf("bench %-16s %4zu prompt, %4zu tok in %6.2f s: %6.2f tok/s, %3d steps, %5.2f acc/step, draft %4.0f ms, target %4.0f ms, agree %.3f, out %016llx\n",
+            printf("bench %-16s %4zu prompt, %4zu tok in %6.2f s: %6.2f tok/s, %3d steps, %5.2f acc/step, draft %4.0f ms, target %4.0f ms, agree %.3f, rows %.1f, out %016llx\n",
                    name.c_str(), pr.size(), g.out.size(), g.t_gen, tps, g.steps, g.steps ? (double) g.accepted / g.steps : 0.0,
                    g.steps ? g.t_draft / g.steps * 1e3 : 0.0, g.steps ? g.t_target / g.steps * 1e3 : 0.0,
-                   g.n_expanded ? (double) g.n_agree / g.n_expanded : 0.0, (unsigned long long) hash);
+                   g.n_expanded ? (double) g.n_agree / g.n_expanded : 0.0, g.steps ? (double) eng.drf->n_rows / g.steps : 0.0,
+                   (unsigned long long) hash);
             fflush(stdout);
             tok += (long) g.out.size(); steps += g.steps; acc += g.accepted; t_gen += g.t_gen; t_draft += g.t_draft; t_target += g.t_target;
             fwd += eng.drf->tm.calls; t_fwd += eng.drf->tm.build + eng.drf->tm.alloc + eng.drf->tm.compute; n_exp += g.n_expanded; n_agr += g.n_agree;

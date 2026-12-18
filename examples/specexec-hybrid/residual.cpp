@@ -9,6 +9,7 @@
 //   llama-residual --ref model-bf16.gguf --draft draft.gguf --imatrix imatrix.gguf \
 //       --tensor-type REGEX=TYPE ... --draft-mix draft-mixed.gguf
 //   llama-residual --draft base.gguf --splice-from other.gguf --tensor-type REGEX=copy ... --splice-out out.gguf
+//   llama-residual --draft draft.gguf --merge residual.gguf [--head] [--shared REGEX] --out-type q8_0 --merge-out target.gguf
 //
 // Reports, over those matrices, the imatrix-weighted squared error relative to the weights'
 // own weighted norm, sum_rc w_c (W - W_hat)^2 / sum_rc w_c W^2 with w_c the mean squared input
@@ -20,6 +21,9 @@
 // with each tensor that a --tensor-type matches re-quantized from --ref (with the imatrix) and nothing else done.
 // --splice-out writes the --draft file (any GGUF) with the tensors the regexes match copied raw from --splice-from
 // (same shapes, any types): mixes of already-quantized files without quantizing anything.
+// --merge-out writes the target the engine verifies with (--residual [--residual-head] [--residual-shared]) as one
+// plain model: the --merge file with each streamed matrix (and the head with --head) replaced by deq(draft) + deq(R)
+// quantized to --out-type, the --shared ones by the draft's alone; stock llama.cpp then runs the target unchanged.
 // --ref may be the first shard of a split GGUF (name-00001-of-0000N.gguf): the other shards are opened too.
 
 #include "ggml.h"
@@ -203,6 +207,7 @@ static void write_like(const gfile & base, const std::string & path, std::unorde
 
 int main(int argc, char ** argv) {
     std::string ref_p, draft_p, cmp_p, imat_p, out_p, types_s = "q2_k,q3_k", out_type_s = "q2_k", head_type_s, per_p, mix_p, splice_from, splice_out;
+    std::string merge_p, merge_out, shared_s;
     std::vector<std::pair<std::regex, std::string>> overrides;   // --tensor-type, first match wins
     int sample = 1;   // --sample-rows K: errors from every K-th row only (bytes scaled to the full matrix); no --out
     bool head = false;
@@ -224,6 +229,9 @@ int main(int argc, char ** argv) {
         else if (s == "--draft-mix") mix_p = next();
         else if (s == "--splice-from") splice_from = next();
         else if (s == "--splice-out") splice_out = next();
+        else if (s == "--merge")    merge_p = next();
+        else if (s == "--merge-out") merge_out = next();
+        else if (s == "--shared")   shared_s = next();
         else if (s == "--tensor-type") {
             const std::string v = next();
             const size_t eq = v.rfind('=');
@@ -234,6 +242,40 @@ int main(int argc, char ** argv) {
         else DIE("unknown argument %s", s.c_str());
     }
     if (!splice_out.empty() && (draft_p.empty() || splice_from.empty())) DIE("--splice-out needs --draft and --splice-from");
+    if (!merge_out.empty()) {
+        if (draft_p.empty() || merge_p.empty()) DIE("--merge-out needs --draft and --merge");
+        const ggml_type ot = type_by_name(out_type_s);
+        ggml_quantize_init(ot);
+        gfile base, draft;
+        base.open(merge_p);
+        draft.open(draft_p);
+        const std::regex streamed("^blk\\.([0-9]+)\\.(attn_qkv|attn_gate|ssm_out|ssm_alpha|ssm_beta|attn_q|attn_k|attn_v|attn_output|"
+                                  "ffn_up|ffn_down|ffn_gate)\\.weight$");
+        const std::regex shared(shared_s.empty() ? std::string("$^") : shared_s);
+        std::unordered_map<std::string, std::vector<uint8_t>> data;
+        std::map<std::string, ggml_type> types_of;
+        int n_sum = 0, n_shared = 0;
+        for (int64_t i = 0; i < gguf_get_n_tensors(base.g); ++i) {
+            const std::string n = gguf_get_tensor_name(base.g, i);
+            std::smatch m;
+            const bool is_mat = (std::regex_match(n, m, streamed) && std::stoi(m[1]) < n_layer) || (head && n == "output.weight");
+            if (!is_mat) continue;
+            const ggml_tensor * tb = base.get(n), * td = draft.get(n);
+            if (!td || !ggml_are_same_shape(tb, td)) DIE("%s: missing or differently shaped in --draft", n.c_str());
+            std::vector<float> f = draft.f32(n);
+            if (std::regex_match(n, shared)) ++n_shared;
+            else {
+                const std::vector<float> r = base.f32(n);
+                for (size_t k = 0; k < f.size(); ++k) f[k] += r[k];
+                ++n_sum;
+            }
+            data[n] = quantize(ot, f, tb->ne[0], nullptr);
+            types_of[n] = ot;
+        }
+        fprintf(stderr, "%d matrices draft + residual, %d the draft's alone, as %s\n", n_sum, n_shared, ggml_type_name(ot));
+        write_like(base, merge_out, data, types_of);
+        return 0;
+    }
     if (splice_out.empty() && (ref_p.empty() || draft_p.empty() || imat_p.empty())) DIE("usage: %s --ref ref.gguf --draft draft.gguf --imatrix imatrix.gguf [--cmp q.gguf] [--types a,b] [--head] [--out r.gguf --out-type t]", argv[0]);
     if (sample > 1 && !out_p.empty()) DIE("--sample-rows estimates errors; it cannot write --out");
     if (!out_p.empty() && cmp_p.empty()) DIE("--out needs --cmp (the model file it is shaped like)");

@@ -3280,6 +3280,7 @@ struct args_t {
     bool check_serial = false;      // compare with this engine's own token-by-token greedy decoding
     std::string kl_base;            // llama-perplexity --kl-divergence-base file: score the target against it
     int kl_chunks = 0;              // 0: all of the file's chunks
+    std::string kl_dump;            // --kl-dump FILE: --kl-base's per-token KLs as float32, in scoring order (and FILE.nll: target and base NLL pairs)
     std::string kl_text;            // --kl-text: long-context KL against another run of this target (kl_text_eval)
     std::string kl_write, kl_ref;   // --kl-write: store this run's log-probs; --kl-ref: score against a stored run
     int kl_rows = 256;              // --kl-rows: rows scored at the end of each -c chunk
@@ -3376,6 +3377,7 @@ static args_t parse(int argc, char ** argv, const extra_arg_t & extra = nullptr,
         else if (s == "--check-serial") a.check_serial = true;
         else if (s == "--kl-base")      a.kl_base = next();
         else if (s == "--kl-chunks")    a.kl_chunks = std::stoi(next());
+        else if (s == "--kl-dump")      a.kl_dump = next();
         else if (s == "--kl-text")      a.kl_text = next();
         else if (s == "--kl-write")     a.kl_write = next();
         else if (s == "--kl-ref")       a.kl_ref = next();
